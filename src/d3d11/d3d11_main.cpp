@@ -15,6 +15,40 @@ namespace dxvk {
 extern "C" {
   using namespace dxvk;
   
+#ifdef DXVK_QCDX_NATIVE_UMD
+  __declspec(dllexport) HRESULT WINAPI QcdxCreateDevice(
+          const LUID* luid, D3D_FEATURE_LEVEL level, BOOL disableExtraThreads,
+          ID3D11Device** device, ID3D11DeviceContext** context) {
+    if (!device || !context || !luid)
+      return E_INVALIDARG;
+    *device = nullptr;
+    *context = nullptr;
+    try {
+      Rc<DxvkInstance> instance = new DxvkInstance(0);
+      Rc<DxvkAdapter> adapter = instance->findAdapterByLuid(luid);
+      if (!adapter || !adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP))
+        return DXGI_ERROR_NOT_FOUND;
+      Rc<DxvkDevice> renderer = adapter->createDevice(disableExtraThreads != FALSE);
+      if (level > D3D11Device::GetMaxFeatureLevel(*renderer))
+        return DXGI_ERROR_UNSUPPORTED;
+      Com<D3D11DXGIDevice> container = new D3D11DXGIDevice(nullptr, nullptr, nullptr,
+        instance, adapter, renderer, level, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+      HRESULT result = container->QueryInterface(__uuidof(ID3D11Device),
+        reinterpret_cast<void**>(device));
+      if (SUCCEEDED(result))
+        (*device)->GetImmediateContext(context);
+      return result;
+    } catch (const std::bad_alloc&) {
+      return E_OUTOFMEMORY;
+    } catch (const DxvkError& error) {
+      Logger::err(error.message());
+      return DXGI_ERROR_UNSUPPORTED;
+    } catch (...) {
+      return E_FAIL;
+    }
+  }
+#endif
+
   HRESULT D3D11InternalCreateDevice(
           IDXGIFactory*       pFactory,
           IDXGIAdapter*       pAdapter,

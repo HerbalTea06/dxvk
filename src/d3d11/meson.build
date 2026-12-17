@@ -79,7 +79,15 @@ else
   d3d11_dxgi_deps = [ dxgi_dep ]
 endif
 
-d3d11_dll = shared_library(dxvk_name_prefix+'d3d11', dxgi_common_src + d3d11_src + d3d10_src,
+d3d11_name = dxvk_name_prefix+'d3d11'
+if platform == 'windows' and get_option('qcdx_native_umd')
+  d3d11_name = 'qcdxrender'
+elif platform == 'windows' and get_option('qcdx_library_names')
+  d3d11_name = 'qcdxd3d11'
+  # App-created swap chains require the DXVK factory and its private interfaces.
+  d3d11_dxgi_deps = [ lib_gdi32, dxgi_dep ]
+endif
+d3d11_dll = shared_library(d3d11_name, dxgi_common_src + d3d11_src + d3d10_src,
     glsl_generator.process(d3d11_shaders), d3d11_res,
   dependencies        : d3d11_dxgi_deps + [ dxvk_dep, dxbc_spirv_dep ],
   include_directories : dxvk_include_path,

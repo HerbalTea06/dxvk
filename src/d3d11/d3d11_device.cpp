@@ -3903,7 +3903,10 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE D3D11DXGIDevice::GetParent(
           REFIID                  riid,
           void**                  ppParent) {
-    return m_dxgiAdapter->QueryInterface(riid, ppParent);
+    if (!ppParent)
+      return E_POINTER;
+    *ppParent = nullptr;
+    return m_dxgiAdapter ? m_dxgiAdapter->QueryInterface(riid, ppParent) : E_NOINTERFACE;
   }
   
   
@@ -4004,7 +4007,7 @@ namespace dxvk {
       return DXGI_ERROR_INVALID_CALL;
     
     *pAdapter = m_dxgiAdapter.ref();
-    return S_OK;
+    return m_dxgiAdapter ? S_OK : DXGI_ERROR_NOT_FOUND;
   }
   
   

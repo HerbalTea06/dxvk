@@ -580,6 +580,8 @@ namespace dxvk {
     std::atomic<uint64_t>       m_seqHighPrio = { 0u };
     std::atomic<uint64_t>       m_seqOrdered  = { 0u };
 
+    std::exception_ptr          m_failure;
+
     std::atomic<bool>           m_stopped     = { false };
     std::atomic<bool>           m_hasHighPrio = { false };
 
@@ -602,6 +604,10 @@ namespace dxvk {
       return which == DxvkCsQueue::Ordered
         ? m_seqOrdered : m_seqHighPrio;
     }
+
+    dxvk::recursive_mutex m_inlineMutex;
+
+    uint64_t executeInline(DxvkCsQueue queue, DxvkCsChunkRef chunk, bool track);
 
     void threadFunc();
     

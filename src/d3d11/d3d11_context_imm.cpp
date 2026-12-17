@@ -46,8 +46,12 @@ namespace dxvk {
     if (this_thread::isInModuleDetachment())
       return;
 
-    ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
-    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+    try {
+      ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+      SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+    } catch (...) {
+      Logger::err("D3D11 context cleanup encountered a failed command stream");
+    }
     SynchronizeDevice();
   }
   
@@ -77,6 +81,8 @@ namespace dxvk {
           void*                             pData,
           UINT                              DataSize,
           UINT                              GetDataFlags) {
+    m_device->pollCompletions();
+
     if (!pAsync || (DataSize && !pData))
       return E_INVALIDARG;
     
@@ -289,6 +295,8 @@ namespace dxvk {
           D3D11_MAP                   MapType,
           UINT                        MapFlags,
           D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
+    m_device->pollCompletions();
+
     D3D10DeviceLock lock = LockContext();
 
     if (unlikely(!pResource))
@@ -331,6 +339,8 @@ namespace dxvk {
           D3D11_MAP                   MapType,
           UINT                        MapFlags,
           D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
+    m_device->pollCompletions();
+
     if (unlikely(!pMappedResource))
       return E_INVALIDARG;
 
@@ -435,6 +445,8 @@ namespace dxvk {
           D3D11_MAP                   MapType,
           UINT                        MapFlags,
           D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
+    m_device->pollCompletions();
+
     auto mapMode = pResource->GetMapMode();
 
     if (pMappedResource)

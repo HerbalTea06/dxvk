@@ -9,12 +9,26 @@ namespace dxvk {
 
   thread::thread(ThreadProc&& proc)
   : m_data(new ThreadData(std::move(proc))) {
+#if defined(DXVK_QCDX_NATIVE_UMD) || defined(DXVK_QCDX_LIBRARY_NAMES)
+    // A native UMD may release its renderer while a worker is still exiting.
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        reinterpret_cast<LPCWSTR>(&thread::threadProc), &m_data->module)) {
+      delete m_data;
+      throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "Failed to retain thread module");
+    }
+#endif
     m_data->handle = ::CreateThread(nullptr, 0x100000,
       thread::threadProc, m_data, STACK_SIZE_PARAM_IS_A_RESERVATION,
       &m_data->id);
 
     if (!m_data->handle) {
+#if defined(DXVK_QCDX_NATIVE_UMD) || defined(DXVK_QCDX_LIBRARY_NAMES)
+      HMODULE module = m_data->module;
       delete m_data;
+      ::FreeLibrary(module);
+#else
+      delete m_data;
+#endif
       throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "Failed to create thread");
     }
   }
@@ -70,8 +84,15 @@ namespace dxvk {
       exitCode = 1;
     }
 
+#if defined(DXVK_QCDX_NATIVE_UMD) || defined(DXVK_QCDX_LIBRARY_NAMES)
+    HMODULE module = data->module;
+    data->decRef();
+    // Release the final code reference and exit without returning into the DLL.
+    ::FreeLibraryAndExitThread(module, exitCode);
+#else
     data->decRef();
     return exitCode;
+#endif
   }
 
 }

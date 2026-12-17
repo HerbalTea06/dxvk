@@ -24,7 +24,12 @@ else
   dxgi_link_depends += files('dxgi.sym')
 endif
 
-dxgi_dll = shared_library(dxvk_name_prefix+'dxgi', dxgi_src, dxgi_res,
+dxgi_name = dxvk_name_prefix+'dxgi'
+if platform == 'windows' and get_option('qcdx_library_names')
+  dxgi_name = 'qcdxdxgi'
+endif
+
+dxgi_dll = shared_library(dxgi_name, dxgi_src, dxgi_res,
   dependencies        : [ dxvk_dep, dxgi_extra_dep ],
   include_directories : dxvk_include_path,
   install             : true,

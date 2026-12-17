@@ -109,29 +109,49 @@ if platform == 'windows'
     ]
   endif
 
-  lib_d3d9    = cpp.find_library('d3d9')
+  lib_d3d9    = cpp.find_library('d3d9', required: get_option('enable_d3d9') or get_option('enable_d3d8'))
   lib_d3d11   = cpp.find_library('d3d11')
   lib_dxgi    = cpp.find_library('dxgi')
   lib_gdi32   = cpp.find_library('gdi32')
   lib_version = cpp.find_library('version')
 
+  resource_defines = []
+  if get_option('qcdx_library_names')
+    resource_defines += ['DXVK_QCDX_LIBRARY_NAMES']
+    compiler_args += ['-DDXVK_QCDX_LIBRARY_NAMES']
+  endif
+  if get_option('qcdx_native_umd')
+    resource_defines += ['DXVK_QCDX_NATIVE_UMD']
+  endif
+
   if dxvk_is_msvc
+    resource_args = []
+    foreach define : resource_defines
+      resource_args += ['/D' + define]
+    endforeach
     res_ext = '.res'
     wrc = find_program('rc')
     wrc_generator = generator(wrc,
       output    : [ '@BASENAME@' + res_ext ],
-      arguments : [ '/fo', '@OUTPUT@', '@INPUT@' ],
+      arguments : resource_args + [ '/fo', '@OUTPUT@', '@INPUT@' ],
     )
   else
+    resource_args = []
+    foreach define : resource_defines
+      resource_args += ['-D' + define]
+    endforeach
     res_ext = '.o'
     wrc = find_program('windres')
     wrc_generator = generator(wrc,
       output    : [ '@BASENAME@' + res_ext ],
-      arguments : [ '-i', '@INPUT@', '-o', '@OUTPUT@' ],
+      arguments : resource_args + [ '-i', '@INPUT@', '-o', '@OUTPUT@' ],
     )
   endif
 
   dxvk_name_prefix = ''
+  if get_option('qcdx_native_umd')
+    compiler_args += ['-DDXVK_QCDX_NATIVE_UMD']
+  endif
   compiler_args += ['-DDXVK_WSI_WIN32']
 else
   dxvk_abi_version = '0'

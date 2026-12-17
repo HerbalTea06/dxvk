@@ -9,3 +9,5 @@ option('native_sdl2',  type : 'feature', value : 'auto', description: 'Enable SD
 option('native_xcb',  type : 'feature', value : 'auto', description: 'Enable XCB WSI for DXVK Native')
 option('native_wayland',  type : 'feature', value : 'auto', description: 'Enable Wayland WSI for DXVK Native')
 option('native_sdl3',  type : 'feature', value : 'auto', description: 'Enable SDL3 WSI for DXVK Native')
+option('qcdx_native_umd', type : 'boolean', value : false, description: 'Build the private SM8650 native DDI rendering backend')
+option('qcdx_library_names', type : 'boolean', value : false, description: 'Use QCDX names for the packaged Windows graphics libraries')

@@ -457,7 +457,12 @@ namespace dxvk {
     auto dxvkAdapter = adapter->GetDXVKAdapter();
 
     try {
+#ifdef DXVK_QCDX_LIBRARY_NAMES
+      // Native DDI callbacks execute on the runtime caller's thread.
+      auto dxvkDevice = dxvkAdapter->createDevice(true);
+#else
       auto dxvkDevice = dxvkAdapter->createDevice();
+#endif
 
       auto* device = new D3D9DeviceEx(
         this,

@@ -7,7 +7,12 @@ d3d10_core_src = [
 d3d10_core_ld_args      = []
 d3d10_core_link_depends = []
 
-if platform == 'windows'
+d3d10_name = dxvk_name_prefix+'d3d10core'
+if platform == 'windows' and get_option('qcdx_library_names')
+  # D3D10Core queries IDXGIDXVKDevice on the device returned by D3D11.
+  d3d10_name = 'qcdxd3d10core'
+  d3d10_d3d11_dep = d3d11_dep
+elif platform == 'windows'
   d3d10_d3d11_dep = lib_d3d11
 else
   d3d10_core_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d10core.sym') ]
@@ -15,7 +20,7 @@ else
   d3d10_d3d11_dep = d3d11_dep
 endif
 
-d3d10_core_dll = shared_library(dxvk_name_prefix+'d3d10core', d3d10_core_src, d3d10_core_res,
+d3d10_core_dll = shared_library(d3d10_name, d3d10_core_src, d3d10_core_res,
   dependencies        : [ d3d10_d3d11_dep ],
   include_directories : dxvk_include_path,
   install             : true,

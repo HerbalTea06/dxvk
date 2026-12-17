@@ -42,6 +42,9 @@ namespace dxvk {
         CloseHandle(handle);
     }
 
+#if defined(DXVK_QCDX_NATIVE_UMD) || defined(DXVK_QCDX_LIBRARY_NAMES)
+    HMODULE               module = nullptr;
+#endif
     HANDLE                handle = nullptr;
     DWORD                 id     = 0;
     std::atomic<uint32_t> refs   = { 2u };

@@ -163,8 +163,12 @@ namespace dxvk {
     if (this_thread::isInModuleDetachment())
       return;
 
-    ExecuteFlush(true);
-    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+    try {
+      ExecuteFlush(true);
+      SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+    } catch (...) {
+      Logger::err("D3D9 device cleanup encountered a failed command stream");
+    }
 
     if (m_annotation)
       delete m_annotation;
@@ -4937,6 +4941,8 @@ namespace dxvk {
     // on the CS thread so that we can determine whether the
     // resource is currently in use or not.
 
+    m_dxvkDevice->pollCompletions();
+
     // Determine access type to wait for based on map mode
     DxvkAccess access = (MapFlags & D3DLOCK_READONLY)
       ? DxvkAccess::Write
@@ -7585,7 +7591,7 @@ namespace dxvk {
     uint64_t submissionId = m_submissionFence->value();
 
     while (++submissionId <= m_submissionId) {
-      m_submissionFence->wait(submissionId);
+      m_dxvkDevice->waitForFence(*m_submissionFence, submissionId);
 
       // Need to manually update sampler stats here since we
       // might otherwise hit this path again the next time

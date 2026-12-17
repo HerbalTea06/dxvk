@@ -10,6 +10,40 @@
 namespace dxvk::vk {
 
   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
+#if defined(DXVK_QCDX_NATIVE_UMD) || defined(DXVK_QCDX_LIBRARY_NAMES)
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&loadVulkanLibrary), &module))
+      return { };
+
+    std::array<WCHAR, 32768> path = { };
+    DWORD length = GetModuleFileNameW(module, path.data(), DWORD(path.size()));
+    if (!length || length == path.size())
+      return { };
+
+    WCHAR* separator = wcsrchr(path.data(), L'\\');
+    if (!separator || wcscpy_s(separator + 1,
+        path.size() - (separator + 1 - path.data()), L"vulkan_freedreno.dll"))
+      return { };
+
+    HMODULE library = LoadLibraryExW(path.data(), nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!library)
+      return { };
+
+    auto negotiate = reinterpret_cast<VkResult (VKAPI_PTR *)(uint32_t*)>(
+      GetProcAddress(library, "vk_icdNegotiateLoaderICDInterfaceVersion"));
+    auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+      GetProcAddress(library, "vk_icdGetInstanceProcAddr"));
+    uint32_t version = 7u;
+    if (!negotiate || !proc || negotiate(&version) != VK_SUCCESS) {
+      FreeLibrary(library);
+      return { };
+    }
+
+    return std::make_pair(library, proc);
+#else
     static const std::array dllNames = {
 #ifdef _WIN32
       "winevulkan.dll",
@@ -42,6 +76,7 @@ namespace dxvk::vk {
 
     Logger::err("Vulkan: vkGetInstanceProcAddr not found");
     return { };
+#endif
   }
 
   LibraryLoader::LibraryLoader() {

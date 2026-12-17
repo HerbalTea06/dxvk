@@ -803,8 +803,11 @@ namespace dxvk {
       heap.index = i;
       heap.memoryBudget = memInfo.memoryHeaps[i].size;
       heap.properties = memInfo.memoryHeaps[i];
-      heap.enforceBudget = !m_device->isUnifiedMemoryArchitecture()
-        && m_device->properties().core.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+      // WDDM Turnip must keep its UMA allocations within the aperture budget.
+      heap.enforceBudget = (!m_device->isUnifiedMemoryArchitecture()
+        && m_device->properties().core.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        || (m_device->adapter()->kmtLocal()
+         && m_device->adapter()->matchesDriver(VK_DRIVER_ID_MESA_TURNIP));
     }
 
     for (uint32_t i = 0; i < m_memTypeCount; i++) {
@@ -1151,7 +1154,8 @@ namespace dxvk {
         fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
         allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
-        allocation->m_flags.set(DxvkAllocationFlag::Fallback);
+        if (allocation)
+          allocation->m_flags.set(DxvkAllocationFlag::Fallback);
       }
 
       if (!allocation && allocationInfo.mode.isClear()) {
@@ -1606,6 +1610,7 @@ namespace dxvk {
     // a smaller size until we reach a point where we cannot service the
     // allocation.
     DxvkDeviceMemory chunk = { };
+    desiredSize = std::min(desiredSize, m_device->properties().vk11.maxMemoryAllocationSize);
 
     while (!chunk.memory && desiredSize >= std::max(requiredSize, DxvkMemoryPool::MinChunkSize)) {
       chunk = allocateDeviceMemory(type, desiredSize, nullptr);

@@ -9,8 +9,9 @@ namespace dxvk {
     m_appendFence   (new sync::Fence()),
     m_consumeFence  (new sync::Fence()),
     m_writeBufferDescriptorsFn(getWriteBufferDescriptorFn()) {
-    if (m_device->canUseDescriptorHeap() || m_device->canUseDescriptorBuffer())
-      m_thread = std::thread([this] { runWorker(); });
+    if (!m_device->disableExtraThreads() &&
+        (m_device->canUseDescriptorHeap() || m_device->canUseDescriptorBuffer()))
+      m_thread = dxvk::thread([this] { runWorker(); });
   }
 
 
@@ -27,6 +28,11 @@ namespace dxvk {
     // No need to do anything if the block is empty
     if (!m_blocks[m_blockIndex].rangeCount)
       return &m_blocks[m_blockIndex];
+
+    if (m_device->disableExtraThreads()) {
+      processBlock(m_blocks[m_blockIndex]);
+      return &m_blocks[m_blockIndex];
+    }
 
     // Ensure the next block is actually usable
     uint64_t append = m_appendFence->value() + 1u;

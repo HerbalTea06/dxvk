@@ -145,7 +145,7 @@ namespace dxvk {
     std::array<Block, BlockCount> m_blocks = { };
     size_t                        m_blockIndex = 0u;
 
-    std::thread m_thread;
+    dxvk::thread m_thread;
 
     Block* getBlock() {
       return &m_blocks[m_blockIndex];

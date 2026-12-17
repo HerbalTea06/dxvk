@@ -60,7 +60,12 @@ if platform != 'windows'
   d3d9_link_depends += files('d3d9.sym')
 endif
 
-d3d9_dll = shared_library(dxvk_name_prefix+'d3d9', d3d9_src, glsl_generator.process(d3d9_shaders), d3d9_res,
+d3d9_name = dxvk_name_prefix+'d3d9'
+if platform == 'windows' and get_option('qcdx_library_names')
+  d3d9_name = 'qcdxd3d9'
+endif
+
+d3d9_dll = shared_library(d3d9_name, d3d9_src, glsl_generator.process(d3d9_shaders), d3d9_res,
   dependencies        : [ dxbc_spirv_dep, dxvk_dep ],
   include_directories : dxvk_include_path,
   install             : true,
