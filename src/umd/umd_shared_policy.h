@@ -77,6 +77,10 @@ struct SharedState {
   SurfaceRect damage;
   // Lock2 and Unlock2 can reenter the DDI while a publish is in progress.
   uint64_t writeSerial = 0;
+  // Exclusively owned by this device (e.g. a created primary or private
+  // presentable buffer): Flush/Present epochs do not invalidate valid pixels,
+  // while explicit invalidation (rotation, reclaim discard, acquire) still does.
+  bool ownerCached = false;
 };
 
 // A runtime lock or unlock may reenter the DDI and change the cache before
@@ -92,10 +96,12 @@ struct SharedReadGuard {
 // a device-wide fence acquire open a new epoch.
 inline uint64_t nextSharedEpoch(uint64_t epoch) { return epoch + 1; }
 
-// On a new epoch the previous owner's pixels must be fetched again. The
-// device's outstanding writes remain authoritative until it publishes them.
+// On a new epoch the previous owner's pixels must be fetched again, unless
+// this device exclusively owns the surface. Outstanding writes remain
+// authoritative until published.
 inline SurfaceTransfer sharedReadPlan(const SharedState& state, uint64_t epoch, SurfaceRect needed) {
-  const auto valid = state.refreshed == epoch ? state.valid : state.damage;
+  const bool current = state.refreshed == epoch || (state.ownerCached && state.refreshed != 0);
+  const auto valid = current ? state.valid : state.damage;
   needed.include(valid);
   return {needed, valid};
 }

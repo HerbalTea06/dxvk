@@ -790,7 +790,7 @@ bool sharedSurfaceShape(const D3D10DDIARG_CREATERESOURCE& args) {
 // Runs after the cache exists, so a failure here leaves the caller to destroy
 // exactly what it staged.
 HRESULT createSharedResource(Device* device, Resource* resource,
-    const D3D10DDIARG_CREATERESOURCE& args, HANDLE runtime, bool primary, bool capture) {
+    const D3D10DDIARG_CREATERESOURCE& args, HANDLE runtime, bool primary, bool capture, bool ownerCached = false) {
   if (!device->memory.available() || !runtime) return DXGI_ERROR_UNSUPPORTED;
   auto surface = std::make_shared<dxvk::umd::SharedSurface>();
   HRESULT hr = resource->backend.As(&surface->cache);
@@ -798,6 +798,7 @@ HRESULT createSharedResource(Device* device, Resource* resource,
   hr = device->memory.allocate(surface->allocation, runtime,
     args.pMipInfoList[0].TexelWidth, args.pMipInfoList[0].TexelHeight, args.Format, primary, capture);
   if (FAILED(hr)) return hr;
+  surface->state.ownerCached = ownerCached;
   if (args.pInitialDataUP) {
     // The cache already holds the caller's pixels while the allocation is
     // still the kernel's zeros. The cache is authoritative and owes a publish;
@@ -999,7 +1000,8 @@ HRESULT createResourceData(Device* device,
       if (FAILED(hr)) resource->backend.Reset();
     }
     if (hr == S_OK && linearBacking) {
-      hr = createSharedResource(device, resource, *args, runtime.handle, primary.scanout, capture);
+      const bool ownerCached = (!shared || primary.scanout) && !capture;
+      hr = createSharedResource(device, resource, *args, runtime.handle, primary.scanout, capture, ownerCached);
       if (FAILED(hr)) { resource->shared.reset(); resource->backend.Reset(); }
       else if (presentable) {
         resource->present = std::make_shared<PresentSurface>();
@@ -2627,7 +2629,12 @@ HRESULT rotateResourceData(Device* device, DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITI
     std::lock_guard<std::mutex> lock(resourceStorageMutex);
     return stillLiveLocked();
   };
-  if (chain.front().shared) {
+  const bool sharedChain = chain.front().shared != nullptr;
+  const bool rotateCaches = !sharedChain || std::all_of(chain.begin(), chain.end(), [](const Participant& p) {
+    return p.shared->state.ownerCached;
+  });
+  std::vector<uint64_t> serials;
+  if (sharedChain) {
     // Publish to each OLD allocation before rotating. Publishing dirty cache
     // pixels after the swap would overwrite another buffer's frame. Holding
     // the surface also keeps its backing alive across reentrant callbacks.
@@ -2637,7 +2644,13 @@ HRESULT rotateResourceData(Device* device, DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITI
       if (FAILED(hr)) return hr;
       if (!stillLive()) return DXGI_ERROR_DEVICE_REMOVED;
     }
-  } else {
+    if (rotateCaches) {
+      serials.reserve(chain.size());
+      for (const auto& participant : chain)
+        serials.push_back(participant.shared->state.writeSerial);
+    }
+  }
+  if (rotateCaches) {
     D3D11_TEXTURE2D_DESC scratchShape = shape;
     scratchShape.BindFlags = 0; scratchShape.MiscFlags = 0;
     D3D11_TEXTURE2D_DESC old = {};
@@ -2675,12 +2688,26 @@ HRESULT rotateResourceData(Device* device, DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITI
   // runtime callback after preflight. Runtime resource handles stay in place.
   std::lock_guard<std::mutex> lock(resourceStorageMutex);
   if (!stillLiveLocked()) return DXGI_ERROR_DEVICE_REMOVED;
+  bool keepSharedCaches = sharedChain && rotateCaches;
+  if (keepSharedCaches) {
+    for (size_t i = 0; i < chain.size(); ++i) {
+      const auto& state = chain[i].shared->state;
+      if (state.writeSerial != serials[i] || !state.damage.empty()) {
+        keepSharedCaches = false;
+        break;
+      }
+    }
+  }
   for (size_t i = 0; i + 1 < chain.size(); ++i) {
     auto& left = chain[i]; auto& right = chain[i + 1];
     if (left.allocation) left.allocation->swapIdentity(*right.allocation);
+    if (keepSharedCaches) std::swap(left.shared->state, right.shared->state);
   }
-  for (const auto& participant : chain)
-    if (participant.shared) dxvk::umd::invalidateSharedSurface(*participant.shared);
+  for (const auto& participant : chain) {
+    if (!participant.shared) continue;
+    if (keepSharedCaches) ++participant.shared->state.writeSerial;
+    else dxvk::umd::invalidateSharedSurface(*participant.shared);
+  }
   return S_OK;
 }
 
