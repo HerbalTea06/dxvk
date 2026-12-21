@@ -198,7 +198,15 @@ void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb
   if (allowPublish) {
     callbacks.pfnRenderCb = cb.pfnRenderCb;
     callbacks.pfnSignalSynchronizationObject2Cb = cb.pfnSignalSynchronizationObject2Cb;
-    gpuPublish = cb.pfnRenderCb && cb.pfnSignalSynchronizationObject2Cb;
+    callbacks.pfnCreatePagingQueueCb = cb.pfnCreatePagingQueueCb;
+    callbacks.pfnDestroyPagingQueueCb = cb.pfnDestroyPagingQueueCb;
+    callbacks.pfnWaitForSynchronizationObjectFromCpuCb = cb.pfnWaitForSynchronizationObjectFromCpuCb;
+    callbacks.pfnMakeResidentCb = cb.pfnMakeResidentCb;
+    callbacks.pfnEvictCb = cb.pfnEvictCb;
+    const bool residencyReady = !cb.pfnMakeResidentCb
+        || (cb.pfnEvictCb && cb.pfnCreatePagingQueueCb && cb.pfnDestroyPagingQueueCb
+            && cb.pfnWaitForSynchronizationObjectFromCpuCb);
+    gpuPublish = cb.pfnRenderCb && cb.pfnSignalSynchronizationObject2Cb && residencyReady;
   }
   if (!dxgi) callbacks.pfnPresentCb = cb.pfnPresentCb;
   callbacks.pfnAllocateCb = cb.pfnAllocateCb;
@@ -425,16 +433,60 @@ HRESULT RuntimeMemory::download(RuntimeAllocation& out, void* data, UINT pitch, 
     return S_OK;
   });
 }
+HRESULT RuntimeMemory::ensurePagingQueue() {
+  if (!available() || !callbacks.pfnCreatePagingQueueCb || !callbacks.pfnDestroyPagingQueueCb
+      || !callbacks.pfnWaitForSynchronizationObjectFromCpuCb)
+    return DXGI_ERROR_UNSUPPORTED;
+  if (creatingPagingQueue) return DXGI_ERROR_WAS_STILL_DRAWING;
+  if (!paging.hPagingQueue) {
+    creatingPagingQueue = true;
+    auto hr = callbacks.pfnCreatePagingQueueCb(device, &paging);
+    creatingPagingQueue = false;
+    if (closing) return DXGI_ERROR_DEVICE_REMOVED;
+    if (hr != S_OK || !paging.hPagingQueue || !paging.hSyncObject) {
+      if (paging.hPagingQueue) {
+        D3DDDI_DESTROYPAGINGQUEUE destroy = {paging.hPagingQueue};
+        paging = {};
+        callbacks.pfnDestroyPagingQueueCb(device, &destroy);
+      }
+      return FAILED(hr) ? hr : E_FAIL;
+    }
+  }
+  return S_OK;
+}
+
+HRESULT RuntimeMemory::waitPagingFence(UINT64 fenceValue) {
+  if (!fenceValue) return S_OK;
+  D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
+  const auto sync = paging.hSyncObject;
+  wait.ObjectCount = 1;
+  wait.ObjectHandleArray = &sync;
+  wait.FenceValueArray = &fenceValue;
+  return callbacks.pfnWaitForSynchronizationObjectFromCpuCb(device, &wait);
+}
+
 HRESULT RuntimeMemory::dropPublishSource(VidmmSurface& binding) {
   if (auto pending = std::exchange(binding.pendingSource, nullptr))
     binding.publishSource = pending->hAllocation;
   auto handle = std::exchange(binding.publishSource, 0);
+  const bool resident = std::exchange(binding.publishResident, false);
+  binding.publishAddress = nullptr;
+  binding.publishPitch = 0;
   if (!handle) return S_OK;
+  HRESULT evictHr = S_OK;
+  if (resident && callbacks.pfnEvictCb) {
+    D3DDDICB_EVICT evict = {};
+    evict.NumAllocations = 1;
+    evict.AllocationList = &handle;
+    evictHr = callbacks.pfnEvictCb(device, &evict);
+    if (binding.owner != this) return evictHr;
+  }
   D3DDDICB_DEALLOCATE2 drop = {};
   drop.NumAllocations = 1;
   drop.HandleList = &handle;
   drop.Flags.SynchronousDestroy = TRUE;
-  return callbacks.pfnDeallocate2Cb(device, &drop);
+  const HRESULT hr = callbacks.pfnDeallocate2Cb(device, &drop);
+  return FAILED(hr) ? hr : evictHr;
 }
 
 HRESULT RuntimeMemory::createPublishSource(VidmmSurface& binding, const D3D11_MAPPED_SUBRESOURCE& pixels) {
@@ -465,6 +517,24 @@ HRESULT RuntimeMemory::createPublishSource(VidmmSurface& binding, const D3D11_MA
   binding.pendingSource = nullptr;
   if (binding.owner != this) return DXGI_ERROR_DEVICE_REMOVED;
   binding.publishSource = info.hAllocation;
+  if (hr == S_OK && info.hAllocation && callbacks.pfnMakeResidentCb) {
+    hr = ensurePagingQueue();
+    if (binding.owner != this) return DXGI_ERROR_DEVICE_REMOVED;
+    if (hr == S_OK) {
+      D3DDDI_MAKERESIDENT resident = {};
+      resident.hPagingQueue = paging.hPagingQueue;
+      resident.NumAllocations = 1;
+      resident.AllocationList = &binding.publishSource;
+      resident.Flags.CantTrimFurther = TRUE;
+      hr = callbacks.pfnMakeResidentCb(device, &resident);
+      if (binding.owner != this) return DXGI_ERROR_DEVICE_REMOVED;
+      if (hr == S_OK || hr == E_PENDING) {
+        binding.publishResident = true;
+        hr = waitPagingFence(resident.PagingFenceValue);
+        if (binding.owner != this) return DXGI_ERROR_DEVICE_REMOVED;
+      }
+    }
+  }
   if (hr != S_OK || !info.hAllocation) {
     const HRESULT dropped = dropPublishSource(binding);
     if (binding.owner != this) return DXGI_ERROR_DEVICE_REMOVED;
@@ -528,6 +598,46 @@ HRESULT RuntimeMemory::publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* c
   }
   hr = waitForAcquire();
   if (hr != S_OK) return hr;
+  struct DestinationResidency {
+    RuntimeMemory* memory = nullptr;
+    D3DKMT_HANDLE allocation = 0;
+    DestinationResidency() = default;
+    DestinationResidency(const DestinationResidency&) = delete;
+    DestinationResidency& operator=(const DestinationResidency&) = delete;
+    ~DestinationResidency() {
+      if (memory && allocation && memory->available() && memory->callbacks.pfnEvictCb) {
+        D3DDDICB_EVICT evict = {};
+        evict.NumAllocations = 1;
+        evict.AllocationList = &allocation;
+        memory->callbacks.pfnEvictCb(memory->device, &evict);
+      }
+    }
+  } destinationResidency;
+  if (callbacks.pfnMakeResidentCb) {
+    hr = ensurePagingQueue();
+    if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
+    if (hr != S_OK) return S_FALSE;
+    D3DDDI_MAKERESIDENT resident = {};
+    resident.hPagingQueue = paging.hPagingQueue;
+    resident.NumAllocations = 1;
+    resident.AllocationList = &destination;
+    resident.Flags.CantTrimFurther = TRUE;
+    hr = callbacks.pfnMakeResidentCb(device, &resident);
+    if (hr == S_OK || hr == E_PENDING) {
+      destinationResidency.memory = this;
+      destinationResidency.allocation = destination;
+    }
+    if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
+    if (hr == S_OK || hr == E_PENDING) {
+      hr = waitPagingFence(resident.PagingFenceValue);
+      if (!live()) return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if (hr != S_OK) {
+      if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG)
+        return hr;
+      return S_FALSE;
+    }
+  }
   qcdx_region_command command = {};
   command.header.magic = QCDX_ESC_MAGIC;
   command.header.operation = QCDX_RENDER_COPY_REGION;
@@ -677,35 +787,16 @@ HRESULT RuntimeMemory::offer(const D3DDDICB_OFFERALLOCATIONS2& request) {
   return callbacks.pfnOfferAllocations2Cb(device, &request);
 }
 HRESULT RuntimeMemory::reclaim(D3DDDICB_RECLAIMALLOCATIONS3& request) {
-  if (!available() || !callbacks.pfnReclaimAllocations3Cb || !callbacks.pfnCreatePagingQueueCb
-      || !callbacks.pfnDestroyPagingQueueCb || !callbacks.pfnWaitForSynchronizationObjectFromCpuCb)
+  if (!available() || !callbacks.pfnReclaimAllocations3Cb)
     return DXGI_ERROR_UNSUPPORTED;
-  if (creatingPagingQueue) return DXGI_ERROR_WAS_STILL_DRAWING;
-  if (!paging.hPagingQueue) {
-    creatingPagingQueue = true;
-    auto hr = callbacks.pfnCreatePagingQueueCb(device, &paging);
-    creatingPagingQueue = false;
-    if (closing) return DXGI_ERROR_DEVICE_REMOVED;
-    if (hr != S_OK || !paging.hPagingQueue || !paging.hSyncObject) {
-      if (paging.hPagingQueue) {
-        D3DDDI_DESTROYPAGINGQUEUE destroy = {paging.hPagingQueue};
-        paging = {};
-        callbacks.pfnDestroyPagingQueueCb(device, &destroy);
-      }
-      return FAILED(hr) ? hr : E_FAIL;
-    }
-  }
+  HRESULT hr = ensurePagingQueue();
+  if (hr != S_OK) return hr;
   request.PagingQueue = paging.hPagingQueue;
-  HRESULT hr = callbacks.pfnReclaimAllocations3Cb(device, &request);
+  hr = callbacks.pfnReclaimAllocations3Cb(device, &request);
   if (closing) return DXGI_ERROR_DEVICE_REMOVED;
   if (hr != S_OK && hr != E_PENDING) return hr;
   if (!request.PagingFenceValue) return hr == S_OK ? S_OK : E_FAIL;
-  D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
-  const auto sync = paging.hSyncObject;
-  wait.ObjectCount = 1;
-  wait.ObjectHandleArray = &sync;
-  wait.FenceValueArray = &request.PagingFenceValue;
-  return callbacks.pfnWaitForSynchronizationObjectFromCpuCb(device, &wait);
+  return waitPagingFence(request.PagingFenceValue);
 }
 
 static HRESULT waitForFenceEvents(HANDLE ready, HANDLE cancel, DWORD timeout) {
