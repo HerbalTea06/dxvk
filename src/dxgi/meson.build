@@ -13,6 +13,7 @@ dxgi_src = [
   'dxgi_output.cpp',
   'dxgi_surface.cpp',
   'dxgi_swapchain.cpp',
+  'dxgi_swapchain_dispatcher.cpp',
 ]
 
 dxgi_ld_args      = []

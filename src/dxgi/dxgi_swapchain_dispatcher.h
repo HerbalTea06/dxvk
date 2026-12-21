@@ -1,352 +1,336 @@
+/* Dispatch swap-chain calls through ARM64EC-compatible COM entry points. */
 #pragma once
 
 #include "dxgi_swapchain.h"
 
 namespace dxvk {
 
-  class DxgiSwapChainDispatcher : public IDXGISwapChain4 {
+class DxgiSwapChainDispatcher : public IDXGISwapChain4 {
 
-  public:
-
-    DxgiSwapChainDispatcher(IDXGISwapChain4* dispatch, IUnknown* device)
-      : m_device(device),
-        m_dispatch(dispatch) {
+public:
+    DxgiSwapChainDispatcher(_In_ IDXGISwapChain4 *pDispatch, _In_ IUnknown *pDevice)
+        : mpDevice(pDevice), mpDispatch(pDispatch)
+    {
     }
 
-    virtual ~DxgiSwapChainDispatcher() {
+    virtual ~DxgiSwapChainDispatcher()
+    {
     }
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    ULONG STDMETHODCALLTYPE AddRef() {
-      if (likely(m_dispatch != nullptr))
-        return m_dispatch->AddRef();
+    ULONG STDMETHODCALLTYPE
+    AddRef();
 
-      return 0;
-    }
-
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    ULONG STDMETHODCALLTYPE Release() {
-      if (likely(m_dispatch != nullptr)) {
-        ULONG refCount = m_dispatch->Release();
+    ULONG STDMETHODCALLTYPE
+    Release();
 
-        if (unlikely(!refCount)) {
-          // Clear the underlying swap chain pointer. Helps in
-          // use-after-free situations encountered in Divinity
-          // Original Sin Enhanced Edition.
-          m_dispatch = nullptr;
-          delete this;
-        }
-
-        return refCount;
-      }
-
-      return ~0u;
-    }
-
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE QueryInterface(
-            REFIID                    riid,
-            void**                    ppvObject) final {
-      if (ppvObject == nullptr)
-        return E_POINTER;
+    HRESULT STDMETHODCALLTYPE
+    QueryInterface(
+        _In_ REFIID       riid,
+        _COM_Outptr_ void **ppvObject
+        ) final;
 
-      *ppvObject = nullptr;
-
-      if (riid == __uuidof(IUnknown)
-       || riid == __uuidof(IDXGIObject)
-       || riid == __uuidof(IDXGIDeviceSubObject)
-       || riid == __uuidof(IDXGISwapChain)
-       || riid == __uuidof(IDXGISwapChain1)
-       || riid == __uuidof(IDXGISwapChain2)
-       || riid == __uuidof(IDXGISwapChain3)
-       || riid == __uuidof(IDXGISwapChain4)) {
-        *ppvObject = ref(this);
-        return S_OK;
-      }
-
-      if (logQueryInterfaceError(__uuidof(IDXGISwapChain), riid)) {
-        Logger::warn("DxgiSwapChainDispatcher::QueryInterface: Unknown interface query");
-        Logger::warn(str::format(riid));
-      }
-
-      return m_dispatch->QueryInterface(riid, ppvObject);
-    }
-
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetPrivateData(
-            REFGUID       Name,
-            UINT*         pDataSize,
-            void*         pData) final {
-      return m_dispatch->GetPrivateData(Name, pDataSize, pData);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetPrivateData(
+        _In_ REFGUID                            name,
+        _Inout_ UINT                            *pDataSize,
+        _Out_writes_bytes_opt_(*pDataSize) void *pData
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetPrivateData(
-            REFGUID       Name,
-            UINT          DataSize,
-      const void*         pData) final {
-      return m_dispatch->SetPrivateData(Name, DataSize, pData);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetPrivateData(
+        _In_ REFGUID                              name,
+        _In_ UINT                                 dataSize,
+        _In_reads_bytes_opt_(dataSize) const void *pData
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(
-            REFGUID       Name,
-      const IUnknown*     pUnknown) final {
-      return m_dispatch->SetPrivateDataInterface(Name, pUnknown);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetPrivateDataInterface(
+        _In_ REFGUID            name,
+        _In_opt_ const IUnknown *pUnknown
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetParent(
-            REFIID                    riid,
-            void**                    ppParent) final {
-      return m_dispatch->GetParent(riid, ppParent);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetParent(
+        _In_ REFIID       riid,
+        _COM_Outptr_ void **ppParent
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetDevice(
-            REFIID                    riid,
-            void**                    ppDevice) final {
-      return m_dispatch->GetDevice(riid, ppDevice);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetDevice(
+        _In_ REFIID       riid,
+        _COM_Outptr_ void **ppDevice
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetBuffer(
-            UINT                      Buffer,
-            REFIID                    riid,
-            void**                    ppSurface) final {
-      return m_dispatch->GetBuffer(Buffer, riid, ppSurface);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetBuffer(
+        _In_ UINT         buffer,
+        _In_ REFIID       riid,
+        _COM_Outptr_ void **ppSurface
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() final {
-      return m_dispatch->GetCurrentBackBufferIndex();
-    }
+    UINT STDMETHODCALLTYPE
+    GetCurrentBackBufferIndex() final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetContainingOutput(
-            IDXGIOutput**             ppOutput) final {
-      return m_dispatch->GetContainingOutput(ppOutput);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetContainingOutput(
+        _COM_Outptr_ IDXGIOutput **ppOutput
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetDesc(
-            DXGI_SWAP_CHAIN_DESC*     pDesc) final {
-      return m_dispatch->GetDesc(pDesc);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetDesc(
+        _Out_ DXGI_SWAP_CHAIN_DESC *pDesc
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetDesc1(
-            DXGI_SWAP_CHAIN_DESC1*    pDesc) final {
-      return m_dispatch->GetDesc1(pDesc);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetDesc1(
+        _Out_ DXGI_SWAP_CHAIN_DESC1 *pDesc
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetFullscreenState(
-            BOOL*                     pFullscreen,
-            IDXGIOutput**             ppTarget) final {
-      if (likely(m_dispatch != nullptr))
-        return m_dispatch->GetFullscreenState(pFullscreen, ppTarget);
+    HRESULT STDMETHODCALLTYPE
+    GetFullscreenState(
+        _Out_opt_ BOOL               *pFullscreen,
+        _COM_Outptr_opt_ IDXGIOutput **ppTarget
+        ) final;
 
-      if (pFullscreen)
-        *pFullscreen = FALSE;
-
-      if (ppTarget)
-        *ppTarget = nullptr;
-
-      return S_OK;
-    }
-
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(
-            DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pDesc) final {
-      return m_dispatch->GetFullscreenDesc(pDesc);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetFullscreenDesc(
+        _Out_ DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pDesc
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetHwnd(
-            HWND*                     pHwnd) final {
-      return m_dispatch->GetHwnd(pHwnd);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetHwnd(
+        _Out_ HWND *pHwnd
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetCoreWindow(
-            REFIID                    refiid,
-            void**                    ppUnk) final {
-      return m_dispatch->GetCoreWindow(refiid, ppUnk);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetCoreWindow(
+        _In_ REFIID       refiid,
+        _COM_Outptr_ void **ppUnk
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetBackgroundColor(
-            DXGI_RGBA*                pColor) final {
-      return m_dispatch->GetBackgroundColor(pColor);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetBackgroundColor(
+        _Out_ DXGI_RGBA *pColor
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetRotation(
-            DXGI_MODE_ROTATION*       pRotation) final {
-      return m_dispatch->GetRotation(pRotation);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetRotation(
+        _Out_ DXGI_MODE_ROTATION *pRotation
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetRestrictToOutput(
-            IDXGIOutput**             ppRestrictToOutput) final {
-      return m_dispatch->GetRestrictToOutput(ppRestrictToOutput);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetRestrictToOutput(
+        _Out_ IDXGIOutput **ppRestrictToOutput
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetFrameStatistics(
-            DXGI_FRAME_STATISTICS*    pStats) final {
-      return m_dispatch->GetFrameStatistics(pStats);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetFrameStatistics(
+        _Out_ DXGI_FRAME_STATISTICS *pStats
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetLastPresentCount(
-            UINT*                     pLastPresentCount) final {
-      return m_dispatch->GetLastPresentCount(pLastPresentCount);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetLastPresentCount(
+        _Out_ UINT *pLastPresentCount
+        ) final;
 
-
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() final {
-      return m_dispatch->IsTemporaryMonoSupported();
-    }
+    BOOL STDMETHODCALLTYPE
+    IsTemporaryMonoSupported() final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE Present(
-            UINT                      SyncInterval,
-            UINT                      Flags) final {
-      return m_dispatch->Present(SyncInterval, Flags);
-    }
+    HRESULT STDMETHODCALLTYPE
+    Present(
+        _In_ UINT syncInterval,
+        _In_ UINT flags
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE Present1(
-            UINT                      SyncInterval,
-            UINT                      PresentFlags,
-      const DXGI_PRESENT_PARAMETERS*  pPresentParameters) final {
-      return m_dispatch->Present1(SyncInterval, PresentFlags, pPresentParameters);
-    }
+    HRESULT STDMETHODCALLTYPE
+    Present1(
+        _In_ UINT                          syncInterval,
+        _In_ UINT                          presentFlags,
+        _In_ const DXGI_PRESENT_PARAMETERS *pPresentParameters
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE ResizeBuffers(
-            UINT                      BufferCount,
-            UINT                      Width,
-            UINT                      Height,
-            DXGI_FORMAT               NewFormat,
-            UINT                      SwapChainFlags) final {
-      return m_dispatch->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
-    }
+    HRESULT STDMETHODCALLTYPE
+    ResizeBuffers(
+        _In_ UINT        bufferCount,
+        _In_ UINT        width,
+        _In_ UINT        height,
+        _In_ DXGI_FORMAT newFormat,
+        _In_ UINT        swapChainFlags
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE ResizeBuffers1(
-            UINT                      BufferCount,
-            UINT                      Width,
-            UINT                      Height,
-            DXGI_FORMAT               Format,
-            UINT                      SwapChainFlags,
-      const UINT*                     pCreationNodeMask,
-            IUnknown* const*          ppPresentQueue) final {
-      return m_dispatch->ResizeBuffers1(BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
-    }
+    HRESULT STDMETHODCALLTYPE
+    ResizeBuffers1(
+        _In_ UINT                                   bufferCount,
+        _In_ UINT                                   width,
+        _In_ UINT                                   height,
+        _In_ DXGI_FORMAT                            format,
+        _In_ UINT                                   swapChainFlags,
+        _In_reads_opt_(bufferCount) const UINT      *pCreationNodeMask,
+        _In_reads_opt_(bufferCount) IUnknown *const *ppPresentQueue
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE ResizeTarget(
-      const DXGI_MODE_DESC*           pNewTargetParameters) final {
-      return m_dispatch->ResizeTarget(pNewTargetParameters);
-    }
+    HRESULT STDMETHODCALLTYPE
+    ResizeTarget(
+        _In_ const DXGI_MODE_DESC *pNewTargetParameters
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetFullscreenState(
-            BOOL                      Fullscreen,
-            IDXGIOutput*              pTarget) final {
-      if (likely(m_dispatch != nullptr))
-        return m_dispatch->SetFullscreenState(Fullscreen, pTarget);
-      return S_OK;
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetFullscreenState(
+        _In_ BOOL            fullscreen,
+        _In_opt_ IDXGIOutput *pTarget
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetBackgroundColor(
-      const DXGI_RGBA*                pColor) final {
-      return m_dispatch->SetBackgroundColor(pColor);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetBackgroundColor(
+        _In_ const DXGI_RGBA *pColor
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetRotation(
-            DXGI_MODE_ROTATION        Rotation) final {
-      return m_dispatch->SetRotation(Rotation);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetRotation(
+        _In_ DXGI_MODE_ROTATION rotation
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() final {
-      return m_dispatch->GetFrameLatencyWaitableObject();
-    }
+    HANDLE STDMETHODCALLTYPE
+    GetFrameLatencyWaitableObject() final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetMatrixTransform(
-            DXGI_MATRIX_3X2_F*        pMatrix) final {
-      return m_dispatch->GetMatrixTransform(pMatrix);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetMatrixTransform(
+        _Out_ DXGI_MATRIX_3X2_F *pMatrix
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(
-            UINT*                     pMaxLatency) final {
-      return m_dispatch->GetMaximumFrameLatency(pMaxLatency);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetMaximumFrameLatency(
+        _Out_ UINT *pMaxLatency
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE GetSourceSize(
-            UINT*                     pWidth,
-            UINT*                     pHeight) final {
-      return m_dispatch->GetSourceSize(pWidth, pHeight);
-    }
+    HRESULT STDMETHODCALLTYPE
+    GetSourceSize(
+        _Out_ UINT *pWidth,
+        _Out_ UINT *pHeight
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetMatrixTransform(
-      const DXGI_MATRIX_3X2_F*        pMatrix) final {
-      return m_dispatch->SetMatrixTransform(pMatrix);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetMatrixTransform(
+        _In_ const DXGI_MATRIX_3X2_F *pMatrix
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(
-            UINT                      MaxLatency) final {
-      return m_dispatch->SetMaximumFrameLatency(MaxLatency);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetMaximumFrameLatency(
+        _In_ UINT maxLatency
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetSourceSize(
-            UINT                      Width,
-            UINT                      Height) final {
-      return m_dispatch->SetSourceSize(Width, Height);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetSourceSize(
+        _In_ UINT width,
+        _In_ UINT height
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(
-            DXGI_COLOR_SPACE_TYPE     ColorSpace,
-            UINT*                     pColorSpaceSupport) final {
-      return m_dispatch->CheckColorSpaceSupport(ColorSpace, pColorSpaceSupport);
-    }
+    HRESULT STDMETHODCALLTYPE
+    CheckColorSpaceSupport(
+        _In_ DXGI_COLOR_SPACE_TYPE colorSpace,
+        _Out_ UINT                 *pColorSpaceSupport
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetColorSpace1(
-            DXGI_COLOR_SPACE_TYPE     ColorSpace) final {
-      return m_dispatch->SetColorSpace1(ColorSpace);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetColorSpace1(
+        _In_ DXGI_COLOR_SPACE_TYPE colorSpace
+        ) final;
 
+    _IRQL_requires_(PASSIVE_LEVEL)
     DXVK_HOTPATCHABLE_ARM64EC
-    HRESULT STDMETHODCALLTYPE SetHDRMetaData(
-            DXGI_HDR_METADATA_TYPE    Type,
-            UINT                      Size,
-            void*                     pMetaData) final {
-      return m_dispatch->SetHDRMetaData(Type, Size, pMetaData);
-    }
+    HRESULT STDMETHODCALLTYPE
+    SetHDRMetaData(
+        _In_ DXGI_HDR_METADATA_TYPE     type,
+        _In_ UINT                       size,
+        _In_reads_bytes_opt_(size) void *pMetaData
+        ) final;
 
-  private:
-
-    // m_device is not used or reference counted, provided for compatibility with mod engines
+private:
+    // mpDevice is not used or reference counted, provided for compatibility with mod engines
     // which expect to find device pointer in the memory after swapchain interface.
-    IUnknown* m_device;
+    IUnknown *mpDevice;
 
-    IDXGISwapChain4* m_dispatch;
+    IDXGISwapChain4 *mpDispatch;
+};
 
-  };
-
-}
+} // namespace dxvk

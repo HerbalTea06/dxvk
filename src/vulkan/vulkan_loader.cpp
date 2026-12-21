@@ -1,4 +1,7 @@
+/* Load the application-local Turnip ICD or the platform Vulkan loader. */
 #include <tuple>
+#include <cstring>
+#include <cwchar>
 
 #include "vulkan_loader.h"
 
@@ -7,7 +10,77 @@
 #include "../util/util_string.h"
 #include "../util/util_win32_compat.h"
 
+#ifdef _WIN32
+#include <vulkan/vk_icd.h>
+#endif
+
 namespace dxvk::vk {
+
+#ifdef _WIN32
+    extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+    _IRQL_requires_(PASSIVE_LEVEL)
+    static std::pair<HMODULE, PFN_vkGetInstanceProcAddr>
+    DxvkLoadTurnip()
+    {
+        WCHAR                                      path[32768];
+        WCHAR                                     *pFileName;
+        HMODULE                                    hModule;
+        PFN_vkGetInstanceProcAddr                   pGetInstanceProcAddr;
+        PFN_vk_icdNegotiateLoaderICDInterfaceVersion pNegotiate;
+        DWORD                                      pathLength;
+        UINT32                                     version;
+        VkResult                                   result;
+        static CONST WCHAR                         FILE_NAME[] = L"vulkan_freedreno.dll";
+
+        pathLength = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), path, std::size(path));
+        if (!pathLength ||
+            pathLength >= std::size(path)) {
+            return {};
+        }
+
+        pFileName = wcsrchr(path, L'\\');
+        if (!pFileName) {
+            return {};
+        }
+
+        ++pFileName;
+        if (std::size(FILE_NAME) > std::size(path) - (pFileName - path)) {
+            return {};
+        }
+
+        std::memcpy(pFileName, FILE_NAME, sizeof(FILE_NAME));
+        hModule = LoadLibraryExW(path, nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!hModule) {
+            return {};
+        }
+
+        pNegotiate = reinterpret_cast<PFN_vk_icdNegotiateLoaderICDInterfaceVersion>(
+            GetProcAddress(hModule, "vk_icdNegotiateLoaderICDInterfaceVersion"));
+        pGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            GetProcAddress(hModule, "vk_icdGetInstanceProcAddr"));
+        if (!pNegotiate ||
+            !pGetInstanceProcAddr) {
+            Logger::err(str::format("Turnip ICD: step=exports error=", GetLastError()));
+            FreeLibrary(hModule);
+            return {};
+        }
+
+        // ICD interface v4 supplies the Win32 surface ABI for direct dispatch.
+        version = CURRENT_LOADER_ICD_INTERFACE_VERSION;
+        result = pNegotiate(&version);
+        if (result != VK_SUCCESS ||
+            version < 4) {
+            Logger::err(str::format("Turnip ICD: step=negotiate result=", result, " version=", version));
+            FreeLibrary(hModule);
+            return {};
+        }
+
+        Logger::info(str::format("Vulkan: Using application-local Turnip ICD, interface version ", version));
+        return {hModule, pGetInstanceProcAddr};
+    }
+#endif
 
   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
     static const std::array dllNames = {
@@ -44,9 +117,17 @@ namespace dxvk::vk {
     return { };
   }
 
-  LibraryLoader::LibraryLoader() {
-    std::tie(m_library, m_getInstanceProcAddr) = loadVulkanLibrary();
-  }
+    LibraryLoader::LibraryLoader()
+    {
+#ifdef _WIN32
+        std::tie(m_library, m_getInstanceProcAddr) = DxvkLoadTurnip();
+        if (m_getInstanceProcAddr) {
+            return;
+        }
+#endif
+
+        std::tie(m_library, m_getInstanceProcAddr) = loadVulkanLibrary();
+    }
 
   LibraryLoader::LibraryLoader(PFN_vkGetInstanceProcAddr loaderProc, HMODULE ownedModule) {
     m_library = ownedModule;

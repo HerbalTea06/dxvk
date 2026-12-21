@@ -1,5 +1,19 @@
 #pragma once
 
+// Native builds retain the Windows interface annotations as no-ops.
+#define _In_
+#define _In_opt_
+#define _In_reads_bytes_opt_(size)
+#define _In_reads_opt_(count)
+#define _Inout_
+#define _Out_
+#define _Out_opt_
+#define _Out_writes_bytes_opt_(size)
+#define _COM_Outptr_
+#define _COM_Outptr_opt_
+#define _IRQL_requires_(level)
+#define _Use_decl_annotations_
+
 #ifdef __cplusplus
 #include <cstdint>
 #include <cstring>
