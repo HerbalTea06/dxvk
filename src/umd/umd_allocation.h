@@ -19,7 +19,7 @@ struct VidmmSurface {
   void* publishAddress = nullptr;
   UINT publishPitch = 0;
   D3DDDI_ALLOCATIONINFO2* pendingSource = nullptr;
-  bool locked = false, publishing = false;
+  bool locked = false, publishing = false, publishResident = false;
   // Runtime callbacks can reenter teardown after assigning an output handle.
   D3DDDICB_ALLOCATE* pendingAllocate = nullptr;
   D3DDDICB_LOCK2* pendingLock = nullptr;
@@ -105,6 +105,8 @@ private:
   template<typename GetPixels>
   HRESULT transfer(RuntimeAllocation& out, bool publish, SurfaceTransfer region, SharedReadGuard guard, GetPixels getPixels,
                    SharedReadGuard* published = nullptr);
+  HRESULT ensurePagingQueue();
+  HRESULT waitPagingFence(UINT64 fenceValue);
   HRESULT publishGpu(RuntimeAllocation& out, ID3D11DeviceContext* context, ID3D11Texture2D* image, SurfaceRect area);
   HRESULT createPublishSource(VidmmSurface& binding, const D3D11_MAPPED_SUBRESOURCE& pixels);
   HRESULT dropPublishSource(VidmmSurface& binding);
