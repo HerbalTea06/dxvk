@@ -6,6 +6,7 @@
 #include "d3d9_shader_code.h"
 #include "d3d9_surface.h"
 #include "d3d9_swapchain.h"
+#include "d3d9_volume.h"
 #include "../dxvk/dxvk_util.h"
 
 namespace dxvk {
@@ -76,13 +77,43 @@ namespace dxvk {
   }
 
 
-  HRESULT D3D9DeviceEx::SetNativeRenderTarget(IDirect3DSurface9* target) {
+  HRESULT D3D9DeviceEx::SetNativeRenderTarget(DWORD index, IDirect3DSurface9* target) {
     D3D9DeviceLock lock = LockDevice();
-    if (!m_parent->IsNativeRenderer()) return D3DERR_INVALIDCALL;
+    if (!m_parent->IsNativeRenderer() || index >= caps::MaxSimultaneousRenderTargets)
+      return D3DERR_INVALIDCALL;
     auto surface = static_cast<D3D9Surface*>(target);
     if (surface && surface->GetDevice() != this)
       return D3DERR_INVALIDCALL;
-    return SetRenderTargetInternal(0, target);
+    return SetRenderTargetInternal(index, target);
+  }
+
+
+  HRESULT D3D9DeviceEx::CopyNativeVolume(IDirect3DVolume9* destination,
+      UINT dstX, UINT dstY, UINT dstZ, IDirect3DVolume9* source, const D3DBOX& srcBox) {
+    D3D9DeviceLock lock = LockDevice();
+    auto* dst = static_cast<D3D9Volume*>(destination);
+    auto* src = static_cast<D3D9Volume*>(source);
+    if (!IsNativeRenderer() || !dst || !src
+        || dst->GetDevice() != this || src->GetDevice() != this)
+      return D3DERR_INVALIDCALL;
+    auto* dstTex = dst->GetCommonTexture();
+    auto* srcTex = src->GetCommonTexture();
+    if (dstTex->Desc()->Format != srcTex->Desc()->Format
+        || srcTex->Desc()->Pool != D3DPOOL_SYSTEMMEM
+        || dstTex->Desc()->Pool != D3DPOOL_DEFAULT)
+      return D3DERR_INVALIDCALL;
+    const VkOffset3D srcOffset = { int32_t(srcBox.Left), int32_t(srcBox.Top), int32_t(srcBox.Front) };
+    const VkExtent3D extent = {
+      uint32_t(srcBox.Right - srcBox.Left),
+      uint32_t(srcBox.Bottom - srcBox.Top),
+      uint32_t(srcBox.Back - srcBox.Front)
+    };
+    const VkOffset3D dstOffset = { int32_t(dstX), int32_t(dstY), int32_t(dstZ) };
+    UpdateTextureFromBuffer(dstTex, srcTex, dst->GetSubresource(), src->GetSubresource(),
+      srcOffset, extent, dstOffset);
+    dstTex->SetNeedsReadback(dst->GetSubresource(), true);
+    ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+    return D3D_OK;
   }
 
 

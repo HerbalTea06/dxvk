@@ -1109,7 +1109,13 @@ namespace dxvk {
 
     // The native DDI can unbind RT0. The public D3D9 API keeps its non-null
     // RT0 contract; native resources still require this device's ownership.
-    HRESULT SetNativeRenderTarget(IDirect3DSurface9* target);
+    HRESULT SetNativeRenderTarget(DWORD index, IDirect3DSurface9* target);
+
+    // Native DDI volume upload from SYSTEMMEM into a DEFAULT 3D texture level.
+    HRESULT CopyNativeVolume(IDirect3DVolume9* destination,
+                             UINT dstX, UINT dstY, UINT dstZ,
+                             IDirect3DVolume9* source,
+                             const D3DBOX& srcBox);
 
     // A preclipped native clear must not apply viewport/scissor clipping again.
     HRESULT ClearNative(DWORD count, const D3DRECT* rects, DWORD flags,

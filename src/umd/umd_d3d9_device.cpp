@@ -59,6 +59,8 @@ struct Resource {
   UINT bufferLockOffset = 0, bufferLockBytes = 0;
   // Member order releases mip surfaces before their owning texture.
   std::unique_ptr<dxvk::umd::D3D9TextureResource> texture;
+  bool cubeMap = false, volume = false;
+  UINT mipLevels = 0;
   std::vector<Surface> surfaces;
   D3DDDIFORMAT videoFormat = D3DDDIFMT_UNKNOWN;
   bool decodeTarget = false, videoLockable = false;
@@ -114,8 +116,8 @@ struct Device {
   std::array<Stream, 16> streams = {};
   std::array<UINT, 16> streamFrequencies;
   HANDLE indices = nullptr;
-  HANDLE target = nullptr;
-  UINT targetIndex = 0;
+  struct BoundTarget { HANDLE resource = nullptr; UINT subresource = 0; };
+  std::array<BoundTarget, dxvk::caps::MaxSimultaneousRenderTargets> targets = {};
   HANDLE depthStencil = nullptr;
   // Runtime light indices can be sparse. Map them to reusable compact renderer
   // slots instead of allowing an arbitrary index to resize its private vector.
@@ -137,9 +139,13 @@ struct Device {
         for (auto& entry : resources) {
           if (entry.second->bufferLocked) backend->unlockBuffer(*entry.second->buffer);
           for (auto& surface : entry.second->surfaces)
-            if (surface.locked) backend->unlockSurface(*surface.backend, false);
+            if (surface.locked) {
+              if (entry.second->volume) backend->unlockVolume(*surface.backend, false);
+              else backend->unlockSurface(*surface.backend, false);
+            }
         }
-        if (target) backend->setRenderTarget(nullptr);
+        for (UINT i = 0; i < targets.size(); ++i)
+          if (targets[i].resource) backend->setRenderTarget(i, nullptr);
         if (depthStencil) backend->setDepthStencil(nullptr);
         if (declaration) backend->setVertexDeclaration(nullptr);
         if (boundShaders[0]) backend->setShader(ShaderStage::Vertex, nullptr);
@@ -172,7 +178,7 @@ struct Device {
       userStride = 0;
       streams = {};
       indices = nullptr;
-      target = nullptr;
+      targets = {};
       depthStencil = nullptr;
       lights.clear();
       backend.reset();
@@ -239,8 +245,26 @@ Surface* surface(Device& device, HANDLE resource, UINT index) {
   return &entry->second->surfaces[index];
 }
 bool validArea(const RECT& area, const dxvk::umd::D3D9SurfaceDesc& desc) {
-  return area.left >= 0 && area.top >= 0 && area.right > area.left && area.bottom > area.top
-    && UINT(area.right) <= desc.width && UINT(area.bottom) <= desc.height;
+  if (area.left < 0 || area.top < 0 || area.right <= area.left || area.bottom <= area.top
+      || UINT(area.right) > desc.width || UINT(area.bottom) > desc.height) return false;
+  const auto layout = dxvk::umd::d3d9FormatLayout(desc.format);
+  if (layout.compressed) {
+    if ((UINT(area.left) % layout.blockWidth) || (UINT(area.top) % layout.blockHeight)) return false;
+    if ((UINT(area.right) != desc.width && (UINT(area.right) % layout.blockWidth))
+        || (UINT(area.bottom) != desc.height && (UINT(area.bottom) % layout.blockHeight))) return false;
+  }
+  return true;
+}
+bool validBox(const D3DDDIBOX& box, const dxvk::umd::D3D9SurfaceDesc& desc) {
+  if (box.Right <= box.Left || box.Bottom <= box.Top || box.Back <= box.Front
+      || box.Right > desc.width || box.Bottom > desc.height || box.Back > desc.depth) return false;
+  const auto layout = dxvk::umd::d3d9FormatLayout(desc.format);
+  if (layout.compressed) {
+    if ((box.Left % layout.blockWidth) || (box.Top % layout.blockHeight)) return false;
+    if ((box.Right != desc.width && (box.Right % layout.blockWidth))
+        || (box.Bottom != desc.height && (box.Bottom % layout.blockHeight))) return false;
+  }
+  return true;
 }
 
 #include "umd_d3d9_video_ddi.inl"
@@ -252,7 +276,7 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
       std::find(std::begin(dxvk::umd::dxva9Formats), std::end(dxvk::umd::dxva9Formats), input.Format) != std::end(dxvk::umd::dxva9Formats))
     return operation(handle, [&](Device& device) { return createVideoResource9(device, input, args); });
   const bool buffer = input.Flags.VertexBuffer || input.Flags.IndexBuffer;
-  if (input.Flags.Value & ~(buffer ? UINT(0x21800cc) : UINT(0x11087))) return E_INVALIDARG;
+  if (input.Flags.Value & ~(buffer ? UINT(0x21800cc) : UINT(0x71087))) return E_INVALIDARG;
   if (buffer && (bool(input.Flags.VertexBuffer) == bool(input.Flags.IndexBuffer) || input.SurfCount != 1))
     return E_INVALIDARG;
   // This hint describes vertex buffers. The system D3D8 runtime also supplies
@@ -262,30 +286,42 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
     return E_INVALIDARG;
   const bool target = input.Flags.RenderTarget != 0;
   const bool depth = input.Flags.ZBuffer != 0;
-  const bool texture = input.Flags.Texture != 0;
+  const bool cube = input.Flags.CubeMap != 0;
+  const bool volume = input.Flags.Volume != 0;
+  const bool texture = input.Flags.Texture != 0 || cube || volume;
   const bool dynamic = input.Flags.Dynamic != 0;
   // DiscardRenderTarget permits dropping old pixels; retaining them is valid.
   // The runtime supplies this hint for color and depth/stencil buffers. It does
   // not imply primary ownership, sharing, or a different allocation contract.
   if (input.Flags.DiscardRenderTarget && ((!target && !depth) || buffer)) return E_INVALIDARG;
+  if (cube && (volume || depth)) return E_INVALIDARG;
+  if (volume && (target || depth)) return E_INVALIDARG;
   if (!buffer && dynamic && (!texture || target || depth)) return E_INVALIDARG;
   if (depth && (target || texture || input.SurfCount != 1)) return E_INVALIDARG;
   if (input.Flags.NotLockable && !target && !texture && !buffer && !depth) return E_INVALIDARG;
-  if ((target || depth) && (input.MultisampleType != D3DDDIMULTISAMPLE_NONE || input.MultisampleQuality))
+  const UINT sampleCount = dxvk::umd::d3d9SampleCount(
+    static_cast<D3DMULTISAMPLE_TYPE>(input.MultisampleType), input.MultisampleQuality);
+  if (!sampleCount) return E_INVALIDARG;
+  if (sampleCount > 1 && (buffer || texture || (!target && !depth) || input.Pool == D3DDDIPOOL_SYSTEMMEM))
     return E_INVALIDARG;
   if (input.Pool != D3DDDIPOOL_SYSTEMMEM && input.Pool != D3DDDIPOOL_VIDEOMEMORY
       && input.Pool != D3DDDIPOOL_LOCALVIDMEM && input.Pool != D3DDDIPOOL_NONLOCALVIDMEM)
     return E_INVALIDARG;
   if ((target || depth) && input.Pool == D3DDDIPOOL_SYSTEMMEM) return E_INVALIDARG;
-  if (texture && (!input.MipLevels || input.MipLevels != input.SurfCount || input.MipLevels > 32
+  if (texture && (!input.MipLevels || input.MipLevels > 32
+      || input.SurfCount != (cube ? input.MipLevels * 6 : input.MipLevels)
       || (input.Flags.NotLockable && input.Pool == D3DDDIPOOL_SYSTEMMEM))) return E_INVALIDARG;
   const auto format = static_cast<D3DFORMAT>(input.Format);
+  const auto layout = dxvk::umd::d3d9FormatLayout(format);
   if (buffer) {
     if (input.Flags.IndexBuffer ? (format != D3DFMT_INDEX16 && format != D3DFMT_INDEX32)
                                 : format != D3DFMT_VERTEXDATA) return E_INVALIDARG;
   } else if (depth) {
-    if (format != D3DFMT_D16 && format != D3DFMT_D24S8) return E_INVALIDARG;
-  } else if (format != D3DFMT_A8R8G8B8 && format != D3DFMT_X8R8G8B8) return E_INVALIDARG;
+    if (!layout.depth) return E_INVALIDARG;
+  } else {
+    if (!layout.blockBytes || layout.depth) return E_INVALIDARG;
+    if (target && !layout.renderTarget) return E_INVALIDARG;
+  }
   dxvk::umd::D3D9BufferDesc bufferDesc;
   std::vector<uint8_t> bufferInitialData;
   std::vector<dxvk::umd::D3D9SurfaceDesc> descriptions;
@@ -320,23 +356,42 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
     for (UINT i = 0; i < input.SurfCount; ++i) {
       const auto info = input.pSurfList[i];
       dxvk::umd::D3D9SurfaceDesc desc;
-      desc.width = info.Width; desc.height = info.Height; desc.format = format;
+      desc.width = info.Width; desc.height = info.Height; desc.depth = volume ? info.Depth : 1;
+      desc.format = format;
+      desc.multisampleType = static_cast<D3DMULTISAMPLE_TYPE>(input.MultisampleType);
+      desc.multisampleQuality = input.MultisampleQuality;
       desc.renderTarget = target; desc.systemMemory = input.Pool == D3DDDIPOOL_SYSTEMMEM;
       desc.depthStencil = depth;
       desc.dynamic = dynamic;
-      desc.lockable = !depth && !input.Flags.NotLockable && (!texture || desc.systemMemory || dynamic);
-      if (!desc.width || !desc.height || desc.width > UINT(INT_MAX / 4) || desc.height > UINT(INT_MAX))
+      desc.lockable = !depth && sampleCount == 1 && !input.Flags.NotLockable
+        && (!texture || desc.systemMemory || dynamic);
+      if (!desc.width || !desc.height || !desc.depth
+          || desc.width > UINT(INT_MAX / layout.blockBytes) || desc.height > UINT(INT_MAX)
+          || (volume && desc.depth > 2048))
         return E_INVALIDARG;
-      if (texture && i) {
+      const UINT mip = cube ? (i % input.MipLevels) : i;
+      if (cube && !mip && (desc.width != desc.height || (i && desc.width != descriptions[0].width)))
+        return E_INVALIDARG;
+      if (texture && mip) {
         const auto& previous = descriptions.back();
-        if ((previous.width == 1 && previous.height == 1)
+        if ((previous.width == 1 && previous.height == 1 && previous.depth == 1)
             || desc.width != std::max(1u, previous.width / 2)
-            || desc.height != std::max(1u, previous.height / 2)) return E_INVALIDARG;
+            || desc.height != std::max(1u, previous.height / 2)
+            || desc.depth != std::max(1u, previous.depth / 2)) return E_INVALIDARG;
       }
       if (info.pSysMem) {
-        if (!desc.systemMemory || info.SysMemPitch < desc.width * 4 || info.SysMemPitch > UINT(INT_MAX))
+        const UINT rowBytes = dxvk::umd::d3d9RowBytes(format, desc.width);
+        const UINT rowCount = dxvk::umd::d3d9RowCount(format, desc.height);
+        if (!desc.systemMemory || !rowBytes || !rowCount
+            || info.SysMemPitch < rowBytes || info.SysMemPitch > UINT(INT_MAX))
           return E_INVALIDARG;
-        const uint64_t size = uint64_t(info.SysMemPitch) * (desc.height - 1) + uint64_t(desc.width) * 4;
+        uint64_t size = uint64_t(info.SysMemPitch) * (rowCount - 1) + rowBytes;
+        if (volume) {
+          if (info.SysMemSlicePitch < uint64_t(info.SysMemPitch) * rowCount
+              || info.SysMemSlicePitch > UINT(INT_MAX)) return E_INVALIDARG;
+          size += uint64_t(info.SysMemSlicePitch) * (desc.depth - 1);
+          desc.systemSlicePitch = info.SysMemSlicePitch;
+        }
         if (size > UINTPTR_MAX - reinterpret_cast<uintptr_t>(info.pSysMem)) return E_INVALIDARG;
         desc.systemData = const_cast<void*>(info.pSysMem); desc.systemPitch = info.SysMemPitch;
       }
@@ -351,6 +406,9 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
       } reservation{device, input.hResource};
       auto resource = std::make_unique<Resource>();
       resource->runtime = input.hResource;
+      resource->cubeMap = cube;
+      resource->volume = volume;
+      resource->mipLevels = texture ? input.MipLevels : 0;
       resource->surfaces.reserve(descriptions.size());
       if (buffer) {
         resource->bufferDesc = bufferDesc;
@@ -360,8 +418,11 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
         if (!resource->buffer) return E_FAIL;
       } else if (texture) {
         std::vector<std::unique_ptr<dxvk::umd::D3D9SurfaceResource>> levels;
-        const HRESULT hr = result(device.backend->createTexture(descriptions.data(), input.MipLevels,
-          resource->texture, levels));
+        const HRESULT hr = result(cube
+          ? device.backend->createCubeTexture(descriptions.data(), input.MipLevels, resource->texture, levels)
+          : volume
+          ? device.backend->createVolumeTexture(descriptions.data(), input.MipLevels, resource->texture, levels)
+          : device.backend->createTexture(descriptions.data(), input.MipLevels, resource->texture, levels));
         if (FAILED(hr)) return hr;
         if (!resource->texture || levels.size() != descriptions.size()) return E_FAIL;
         for (size_t i = 0; i < levels.size(); ++i) {
@@ -405,6 +466,8 @@ HRESULT APIENTRY present(HANDLE handle, const D3DDDIARG_PRESENT* args) {
     auto& surface = resource.surfaces[0];
     if (!surface.desc.renderTarget || surface.desc.depthStencil
         || surface.desc.systemMemory || surface.locked) return E_INVALIDARG;
+    if (surface.desc.format != D3DFMT_A8R8G8B8 && surface.desc.format != D3DFMT_X8R8G8B8)
+      return D3DERR_NOTAVAILABLE;
     if (!device.memory.available()) return D3DERR_NOTAVAILABLE;
     HRESULT hr = result(device.backend->flush());
     if (FAILED(hr)) return hr;
@@ -450,10 +513,11 @@ HRESULT APIENTRY destroyResource(HANDLE handle, HANDLE token) {
     if (entry->second->bufferLocked) return E_INVALIDARG;
     for (const auto& item : entry->second->surfaces)
       if (item.locked) return E_INVALIDARG;
-    if (device.target == token) {
-      const HRESULT hr = result(device.backend->setRenderTarget(nullptr));
+    for (UINT i = 0; i < device.targets.size(); ++i) {
+      if (device.targets[i].resource != token) continue;
+      const HRESULT hr = result(device.backend->setRenderTarget(i, nullptr));
       if (FAILED(hr) && hr != D3DERR_DEVICELOST) return hr;
-      device.target = nullptr;
+      device.targets[i] = {};
     }
     if (device.depthStencil == token) {
       const HRESULT hr = result(device.backend->setDepthStencil(nullptr));
@@ -494,12 +558,12 @@ HRESULT APIENTRY destroyResource(HANDLE handle, HANDLE token) {
 HRESULT APIENTRY setRenderTarget(HANDLE handle, const D3DDDIARG_SETRENDERTARGET* args) {
   if (!args) return E_INVALIDARG;
   const auto input = *args;
-  if (input.RenderTargetIndex) return E_INVALIDARG;
+  if (input.RenderTargetIndex >= dxvk::caps::MaxSimultaneousRenderTargets) return E_INVALIDARG;
   return operation(handle, [&](Device& device) {
     auto target = input.hRenderTarget ? surface(device, input.hRenderTarget, input.SubResourceIndex) : nullptr;
     if (input.hRenderTarget && (!target || !target->desc.renderTarget || target->locked)) return E_INVALIDARG;
-    const HRESULT hr = result(device.backend->setRenderTarget(target ? target->backend.get() : nullptr));
-    if (SUCCEEDED(hr)) { device.target = input.hRenderTarget; device.targetIndex = input.SubResourceIndex; }
+    const HRESULT hr = result(device.backend->setRenderTarget(input.RenderTargetIndex, target ? target->backend.get() : nullptr));
+    if (SUCCEEDED(hr)) device.targets[input.RenderTargetIndex] = {input.hRenderTarget, input.SubResourceIndex};
     return hr;
   });
 }
@@ -527,10 +591,18 @@ HRESULT APIENTRY clear(HANDLE handle, const D3DDDIARG_CLEAR* args, UINT count, c
   if ((input.Flags & D3DCLEAR_STENCIL) && input.FillStencil > 255) return E_INVALIDARG;
   std::vector<RECT> areas;
   return preparedOperation(handle, [&](Device& device) {
-    auto target = (input.Flags & D3DCLEAR_TARGET) ? surface(device, device.target, device.targetIndex) : nullptr;
+    auto target = (input.Flags & D3DCLEAR_TARGET)
+      ? surface(device, device.targets[0].resource, device.targets[0].subresource) : nullptr;
     auto depth = (input.Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL))
       ? surface(device, device.depthStencil, 0) : nullptr;
     if ((input.Flags & D3DCLEAR_TARGET) && (!target || target->locked)) return E_INVALIDARG;
+    if (input.Flags & D3DCLEAR_TARGET) {
+      for (UINT i = 1; i < device.targets.size(); ++i) {
+        if (!device.targets[i].resource) continue;
+        auto extra = surface(device, device.targets[i].resource, device.targets[i].subresource);
+        if (!extra || extra->locked) return E_INVALIDARG;
+      }
+    }
     if ((input.Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) && (!depth || depth->locked)) return E_INVALIDARG;
     if ((input.Flags & D3DCLEAR_STENCIL) && depth->desc.format != D3DFMT_D24S8) return E_INVALIDARG;
     if (uint64_t(count) * sizeof(RECT) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(rects)) return E_INVALIDARG;
@@ -559,8 +631,11 @@ HRESULT APIENTRY colorFill(HANDLE handle, const D3DDDIARG_COLORFILL* args) {
   // This legacy table has no corresponding begin/end presentation ownership.
   if (input.Flags.PresentToDwm) return D3DERR_NOTAVAILABLE;
   return operation(handle, [&](Device& device) -> HRESULT {
+    const auto res = device.resources.find(input.hResource);
     auto item = surface(device, input.hResource, input.SubResourceIndex);
-    if (!item || item->locked || item->desc.depthStencil || item->desc.systemMemory
+    if (res == device.resources.end() || res->second->volume
+        || !item || item->locked || item->desc.depthStencil || item->desc.systemMemory
+        || dxvk::umd::d3d9FormatLayout(item->desc.format).compressed
         || !validArea(input.DstRect, item->desc)) return E_INVALIDARG;
     const HRESULT hr = device.backend->colorFill(*item->backend, input.DstRect, input.Color);
     if (hr != S_OK) return hr;
@@ -588,11 +663,16 @@ HRESULT APIENTRY blt(HANDLE handle, const D3DDDIARG_BLT* args) {
           src.data(), src.bytes, src.width, src.height, src.pitch, source->second->videoFormat,
           src.color, input.SrcRect, input.Flags.Linear != 0);
     }
+    if (source->second->volume || target->second->volume) return E_INVALIDARG;
     auto src = surface(device, input.hSrcResource, input.SrcSubResourceIndex);
     auto dst = surface(device, input.hDstResource, input.DstSubResourceIndex);
     if (!src || !dst || src->locked || dst->locked || src->desc.depthStencil || dst->desc.depthStencil
         || src->desc.format != dst->desc.format
         || !validArea(input.SrcRect, src->desc) || !validArea(input.DstRect, dst->desc))
+      return E_INVALIDARG;
+    const UINT srcSamples = dxvk::umd::d3d9SampleCount(src->desc.multisampleType, src->desc.multisampleQuality);
+    const UINT dstSamples = dxvk::umd::d3d9SampleCount(dst->desc.multisampleType, dst->desc.multisampleQuality);
+    if ((srcSamples > 1 || dstSamples > 1) && (src->desc.systemMemory || dst->desc.systemMemory))
       return E_INVALIDARG;
     // UpdateSurface and readback copies preserve dimensions. GPU surfaces
     // use DXVK StretchRect, including its temporary for overlapping copies.
@@ -669,6 +749,38 @@ HRESULT APIENTRY lockResource(HANDLE handle, D3DDDIARG_LOCK* args) {
       args->pSurfData = data; args->Pitch = 0; args->SlicePitch = 0;
       return S_OK;
     }
+    if (resource != device.resources.end() && resource->second->volume) {
+      if (input.Flags.Value & ~UINT(0x2cb)) return E_INVALIDARG;
+      auto item = surface(device, input.hResource, input.SubResourceIndex);
+      if (!item || !item->desc.lockable || item->locked
+          || bool(input.Flags.NotifyOnly) != bool(item->desc.systemData)) return E_INVALIDARG;
+      if (input.Flags.Discard && (!item->desc.dynamic || input.SubResourceIndex
+          || input.Flags.BoxValid || input.Flags.ReadOnly
+          || std::any_of(resource->second->surfaces.begin(), resource->second->surfaces.end(),
+            [](const Surface& level) { return level.locked; }))) return E_INVALIDARG;
+      D3DBOX box = {};
+      if (input.Flags.BoxValid) {
+        if (!validBox(input.Box, item->desc)) return E_INVALIDARG;
+        box.Left = input.Box.Left; box.Top = input.Box.Top;
+        box.Right = input.Box.Right; box.Bottom = input.Box.Bottom;
+        box.Front = input.Box.Front; box.Back = input.Box.Back;
+      }
+      const DWORD flags = (input.Flags.ReadOnly ? D3DLOCK_READONLY : 0)
+        | (input.Flags.Discard ? D3DLOCK_DISCARD : 0)
+        | (input.Flags.DoNotWait ? D3DLOCK_DONOTWAIT : 0);
+      D3DLOCKED_BOX mapping = {};
+      const HRESULT hr = result(device.backend->lockVolume(*item->backend,
+        input.Flags.BoxValid ? &box : nullptr, flags, mapping));
+      if (FAILED(hr)) return hr;
+      if (!mapping.pBits || mapping.RowPitch <= 0 || mapping.SlicePitch <= 0) {
+        device.backend->unlockVolume(*item->backend, false);
+        return E_FAIL;
+      }
+      item->locked = true; item->notifyOnly = input.Flags.NotifyOnly != 0;
+      args->pSurfData = mapping.pBits; args->Pitch = UINT(mapping.RowPitch);
+      args->SlicePitch = UINT(mapping.SlicePitch);
+      return S_OK;
+    }
     if (input.Flags.Value & ~UINT(0x2ab)) return E_INVALIDARG;
     auto item = surface(device, input.hResource, input.SubResourceIndex);
     if (!item || !item->desc.lockable || item->locked
@@ -676,7 +788,10 @@ HRESULT APIENTRY lockResource(HANDLE handle, D3DDDIARG_LOCK* args) {
     // A top-level DISCARD may replace the backing of the whole mip chain.
     // Reject it while any level is mapped, and never pass a partial/read-only
     // or lower-level discard to the renderer. NOOVERWRITE remains buffer-only.
-    if (input.Flags.Discard && (!item->desc.dynamic || input.SubResourceIndex
+    const bool topLevel = resource->second->cubeMap
+      ? (resource->second->mipLevels && (input.SubResourceIndex % resource->second->mipLevels) == 0)
+      : (input.SubResourceIndex == 0);
+    if (input.Flags.Discard && (!item->desc.dynamic || !topLevel
         || input.Flags.AreaValid || input.Flags.ReadOnly
         || std::any_of(resource->second->surfaces.begin(), resource->second->surfaces.end(),
           [](const Surface& level) { return level.locked; }))) return E_INVALIDARG;
@@ -734,7 +849,9 @@ HRESULT APIENTRY unlockResource(HANDLE handle, const D3DDDIARG_UNLOCK* args) {
     }
     auto item = surface(device, input.hResource, input.SubResourceIndex);
     if (!item || !item->locked || bool(input.Flags.NotifyOnly) != item->notifyOnly) return E_INVALIDARG;
-    const HRESULT hr = result(device.backend->unlockSurface(*item->backend));
+    const HRESULT hr = result(resource->second->volume
+      ? device.backend->unlockVolume(*item->backend)
+      : device.backend->unlockSurface(*item->backend));
     if (SUCCEEDED(hr)) item->locked = false;
     return hr;
   });
@@ -826,23 +943,34 @@ HRESULT APIENTRY texBlt(HANDLE handle, const D3DDDIARG_TEXBLT* args) {
     const auto src = device.resources.find(input.hSrcResource);
     const auto dst = device.resources.find(input.hDstResource);
     if (src == device.resources.end() || dst == device.resources.end()
-        || !src->second->texture || !dst->second->texture || input.DstPoint.x < 0 || input.DstPoint.y < 0)
+        || !src->second->texture || !dst->second->texture
+        || src->second->volume || dst->second->volume
+        || src->second->cubeMap != dst->second->cubeMap
+        || input.DstPoint.x < 0 || input.DstPoint.y < 0)
       return E_INVALIDARG;
+    const bool cube = src->second->cubeMap;
+    if (cube && input.CubeMapFace >= 6) return E_INVALIDARG;
     auto& sources = src->second->surfaces;
     auto& destinations = dst->second->surfaces;
-    if (sources[0].desc.format != destinations[0].desc.format || !validArea(input.SrcRect, sources[0].desc))
+    const size_t srcBase = cube ? size_t(input.CubeMapFace) * src->second->mipLevels : 0;
+    const size_t srcMips = cube ? src->second->mipLevels : sources.size();
+    const size_t dstBase = cube ? size_t(input.CubeMapFace) * dst->second->mipLevels : 0;
+    const size_t dstMips = cube ? dst->second->mipLevels : destinations.size();
+    if (!srcMips || !dstMips
+        || sources[srcBase].desc.format != destinations[dstBase].desc.format
+        || !validArea(input.SrcRect, sources[srcBase].desc))
       return E_INVALIDARG;
     // Match dimensions, not level numbers: a smaller destination starts at a
-    // corresponding source mip. CubeMapFace is reserved for these 2D textures.
+    // corresponding source mip. For cube maps, operate on the selected face.
     size_t first = 0;
-    while (first < sources.size() && (sources[first].desc.width != destinations[0].desc.width
-        || sources[first].desc.height != destinations[0].desc.height)) ++first;
-    if (first == sources.size()) return E_INVALIDARG;
-    const size_t count = std::min(sources.size() - first, destinations.size());
+    while (first < srcMips && (sources[srcBase + first].desc.width != destinations[dstBase].desc.width
+        || sources[srcBase + first].desc.height != destinations[dstBase].desc.height)) ++first;
+    if (first == srcMips) return E_INVALIDARG;
+    const size_t count = std::min(srcMips - first, dstMips);
     copies.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-      auto& source = sources[first + i];
-      auto& destination = destinations[i];
+      auto& source = sources[srcBase + first + i];
+      auto& destination = destinations[dstBase + i];
       if (source.locked || destination.locked) return E_INVALIDARG;
       const uint64_t divisor = uint64_t(1) << (first + i);
       RECT from = {LONG(uint64_t(input.SrcRect.left) / divisor), LONG(uint64_t(input.SrcRect.top) / divisor),
@@ -855,12 +983,12 @@ HRESULT APIENTRY texBlt(HANDLE handle, const D3DDDIARG_TEXBLT* args) {
       if (!validArea(to, destination.desc)) return E_INVALIDARG;
       Copy copy{&source, &destination, from, to, {}};
       if (source.desc.systemData && !destination.desc.systemMemory) {
-        const size_t pitch = size_t(from.right - from.left) * 4;
-        const size_t rows = size_t(from.bottom - from.top);
-        if (rows > SIZE_MAX / pitch) return E_INVALIDARG;
+        const size_t pitch = dxvk::umd::d3d9RowBytes(source.desc.format, UINT(from.right - from.left));
+        const size_t rows = dxvk::umd::d3d9RowCount(source.desc.format, UINT(from.bottom - from.top));
+        if (!pitch || !rows || rows > SIZE_MAX / pitch) return E_INVALIDARG;
         copy.upload.resize(pitch * rows);
         auto data = static_cast<const uint8_t*>(source.desc.systemData)
-          + size_t(from.top) * source.desc.systemPitch + size_t(from.left) * 4;
+          + dxvk::umd::d3d9ByteOffset(source.desc.format, source.desc.systemPitch, from.left, from.top);
         for (size_t row = 0; row < rows; ++row)
           std::memcpy(copy.upload.data() + row * pitch, data + row * source.desc.systemPitch, pitch);
       }
@@ -869,9 +997,100 @@ HRESULT APIENTRY texBlt(HANDLE handle, const D3DDDIARG_TEXBLT* args) {
     return S_OK;
   }, [&](Device& device) {
     for (const auto& copy : copies) {
-      const dxvk::umd::D3D9SurfaceUpload upload{copy.upload.data(), UINT(copy.sourceRect.right - copy.sourceRect.left) * 4};
+      const UINT uploadPitch = dxvk::umd::d3d9RowBytes(copy.source->desc.format, UINT(copy.sourceRect.right - copy.sourceRect.left));
+      const dxvk::umd::D3D9SurfaceUpload upload{copy.upload.data(), uploadPitch};
       const HRESULT hr = result(device.backend->copySurface(*copy.destination->backend, copy.destinationRect,
         *copy.source->backend, copy.sourceRect, copy.upload.empty() ? nullptr : &upload));
+      if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+  });
+}
+
+HRESULT APIENTRY volBlt(HANDLE handle, const D3DDDIARG_VOLUMEBLT* args) {
+  if (!args) return E_INVALIDARG;
+  const auto input = *args;
+  struct Copy {
+    Surface* source;
+    Surface* destination;
+    D3DBOX sourceBox;
+    UINT dstX, dstY, dstZ;
+    std::vector<uint8_t> upload;
+  };
+  std::vector<Copy> copies;
+  return preparedOperation(handle, [&](Device& device) {
+    const auto src = device.resources.find(input.hSrcResource);
+    const auto dst = device.resources.find(input.hDstResource);
+    if (src == device.resources.end() || dst == device.resources.end()
+        || !src->second->volume || !dst->second->volume)
+      return E_INVALIDARG;
+    auto& sources = src->second->surfaces;
+    auto& destinations = dst->second->surfaces;
+    if (sources[0].desc.format != destinations[0].desc.format || !validBox(input.SrcBox, sources[0].desc))
+      return E_INVALIDARG;
+    size_t first = 0;
+    while (first < sources.size() && (sources[first].desc.width != destinations[0].desc.width
+        || sources[first].desc.height != destinations[0].desc.height
+        || sources[first].desc.depth != destinations[0].desc.depth)) ++first;
+    if (first == sources.size()) return E_INVALIDARG;
+    const size_t count = std::min(sources.size() - first, destinations.size());
+    copies.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      auto& source = sources[first + i];
+      auto& destination = destinations[i];
+      if (source.locked || destination.locked) return E_INVALIDARG;
+      const uint64_t divisor = uint64_t(1) << (first + i);
+      D3DDDIBOX from = {
+        UINT(uint64_t(input.SrcBox.Left) / divisor),
+        UINT(uint64_t(input.SrcBox.Top) / divisor),
+        UINT(std::min<uint64_t>(source.desc.width, (uint64_t(input.SrcBox.Right) + divisor - 1) / divisor)),
+        UINT(std::min<uint64_t>(source.desc.height, (uint64_t(input.SrcBox.Bottom) + divisor - 1) / divisor)),
+        UINT(uint64_t(input.SrcBox.Front) / divisor),
+        UINT(std::min<uint64_t>(source.desc.depth, (uint64_t(input.SrcBox.Back) + divisor - 1) / divisor))
+      };
+      const UINT x = input.DstX >> i, y = input.DstY >> i, z = input.DstZ >> i;
+      const uint64_t right = uint64_t(x) + from.Right - from.Left;
+      const uint64_t bottom = uint64_t(y) + from.Bottom - from.Top;
+      const uint64_t back = uint64_t(z) + from.Back - from.Front;
+      if (!validBox(from, source.desc) || right > UINT_MAX || bottom > UINT_MAX || back > UINT_MAX)
+        return E_INVALIDARG;
+      D3DDDIBOX to = {x, y, UINT(right), UINT(bottom), z, UINT(back)};
+      if (!validBox(to, destination.desc)) return E_INVALIDARG;
+      D3DBOX srcBox = {};
+      srcBox.Left = from.Left; srcBox.Top = from.Top;
+      srcBox.Right = from.Right; srcBox.Bottom = from.Bottom;
+      srcBox.Front = from.Front; srcBox.Back = from.Back;
+      Copy copy{&source, &destination, srcBox, x, y, z, {}};
+      if (source.desc.systemData && !destination.desc.systemMemory) {
+        const size_t pitch = dxvk::umd::d3d9RowBytes(source.desc.format, from.Right - from.Left);
+        const size_t rows = dxvk::umd::d3d9RowCount(source.desc.format, from.Bottom - from.Top);
+        const size_t slices = from.Back - from.Front;
+        if (!pitch || !rows || !slices || rows > SIZE_MAX / pitch
+            || slices > SIZE_MAX / (pitch * rows)) return E_INVALIDARG;
+        const size_t slicePitch = pitch * rows;
+        copy.upload.resize(slicePitch * slices);
+        for (size_t slice = 0; slice < slices; ++slice) {
+          auto data = static_cast<const uint8_t*>(source.desc.systemData)
+            + size_t(from.Front + slice) * source.desc.systemSlicePitch
+            + dxvk::umd::d3d9ByteOffset(source.desc.format, source.desc.systemPitch, LONG(from.Left), LONG(from.Top));
+          for (size_t row = 0; row < rows; ++row)
+            std::memcpy(copy.upload.data() + slice * slicePitch + row * pitch,
+                        data + row * source.desc.systemPitch, pitch);
+        }
+      }
+      copies.push_back(std::move(copy));
+    }
+    return S_OK;
+  }, [&](Device& device) {
+    for (const auto& copy : copies) {
+      const UINT uploadPitch = dxvk::umd::d3d9RowBytes(copy.source->desc.format,
+        copy.sourceBox.Right - copy.sourceBox.Left);
+      const UINT uploadRows = dxvk::umd::d3d9RowCount(copy.source->desc.format,
+        copy.sourceBox.Bottom - copy.sourceBox.Top);
+      const dxvk::umd::D3D9VolumeUpload upload{copy.upload.data(), uploadPitch, uploadPitch * uploadRows};
+      const HRESULT hr = result(device.backend->copyVolume(*copy.destination->backend,
+        copy.dstX, copy.dstY, copy.dstZ, *copy.source->backend, copy.sourceBox,
+        copy.upload.empty() ? nullptr : &upload));
       if (FAILED(hr)) return hr;
     }
     return S_OK;
@@ -1551,12 +1770,22 @@ HRESULT syncDrawBuffers(Device& device, const std::vector<BufferDrawSnapshot>& s
 }
 
 bool drawTarget(Device& device) {
-  auto target = surface(device, device.target, device.targetIndex);
+  auto target = surface(device, device.targets[0].resource, device.targets[0].subresource);
   if (!target || target->locked) return false;
+  const UINT samples = dxvk::umd::d3d9SampleCount(target->desc.multisampleType, target->desc.multisampleQuality);
+  for (UINT i = 1; i < device.targets.size(); ++i) {
+    if (!device.targets[i].resource) continue;
+    auto extra = surface(device, device.targets[i].resource, device.targets[i].subresource);
+    if (!extra || extra->locked
+        || dxvk::umd::d3d9SampleCount(extra->desc.multisampleType, extra->desc.multisampleQuality) != samples)
+      return false;
+  }
   if (device.depthStencil) {
     auto depth = surface(device, device.depthStencil, 0);
     if (!depth || depth->locked || depth->desc.width < target->desc.width
-        || depth->desc.height < target->desc.height) return false;
+        || depth->desc.height < target->desc.height
+        || dxvk::umd::d3d9SampleCount(depth->desc.multisampleType, depth->desc.multisampleQuality) != samples)
+      return false;
   }
   for (const auto binding : device.boundTextures) {
     if (!binding) continue;
@@ -1719,6 +1948,7 @@ HRESULT dxvk::umd::createAdapterDevice9(const Adapter9& adapter,
   table.pfnClear = clear;
   table.pfnColorFill = colorFill;
   table.pfnBlt = blt;
+  table.pfnVolBlt = volBlt;
   table.pfnBufBlt = bufferBlt;
   table.pfnLock = lockResource;
   table.pfnUnlock = unlockResource;

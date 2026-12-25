@@ -21,17 +21,21 @@ struct D3D9Backend::State {
 
 struct D3D9SurfaceResource::State {
   Com<IDirect3DSurface9> surface;
+  Com<IDirect3DVolume9> volume;
+  Com<IDirect3DSurface9> resolve;
   Com<IDirect3DSurface9> readback;
   D3D9SurfaceDesc desc;
   D3DLOCKED_RECT mapping = {};
   RECT area = {};
+  D3DLOCKED_BOX boxMapping = {};
+  D3DBOX box = {};
   bool locked = false, readOnly = false;
 };
 D3D9SurfaceResource::D3D9SurfaceResource() : m_state(std::make_unique<State>()) { }
 D3D9SurfaceResource::~D3D9SurfaceResource() = default;
 
 struct D3D9TextureResource::State {
-  Com<IDirect3DTexture9> texture;
+  Com<IDirect3DBaseTexture9> texture;
 };
 D3D9TextureResource::D3D9TextureResource() : m_state(std::make_unique<State>()) { }
 D3D9TextureResource::~D3D9TextureResource() = default;
@@ -300,10 +304,10 @@ HRESULT D3D9Backend::createSurface(const D3D9SurfaceDesc& desc,
   state.desc = desc;
   const HRESULT hr = desc.depthStencil
     ? m_state->d3d->CreateDepthStencilSurface(desc.width, desc.height, desc.format,
-        D3DMULTISAMPLE_NONE, 0, FALSE, &state.surface, nullptr)
+        desc.multisampleType, desc.multisampleQuality, FALSE, &state.surface, nullptr)
     : desc.renderTarget
     ? m_state->d3d->CreateRenderTarget(desc.width, desc.height, desc.format,
-        D3DMULTISAMPLE_NONE, 0, desc.lockable, &state.surface, nullptr)
+        desc.multisampleType, desc.multisampleQuality, desc.lockable, &state.surface, nullptr)
     : m_state->d3d->CreateOffscreenPlainSurface(desc.width, desc.height, desc.format,
         desc.systemMemory ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT, &state.surface, nullptr);
   if (hr != S_OK || !state.surface) return FAILED(hr) ? hr : E_FAIL;
@@ -311,9 +315,9 @@ HRESULT D3D9Backend::createSurface(const D3D9SurfaceDesc& desc,
   return S_OK;
 }
 
-HRESULT D3D9Backend::setRenderTarget(D3D9SurfaceResource* target) {
+HRESULT D3D9Backend::setRenderTarget(UINT index, D3D9SurfaceResource* target) {
   auto surface = target ? target->m_state->surface.ptr() : nullptr;
-  return m_state->d3d->SetNativeRenderTarget(surface);
+  return m_state->d3d->SetNativeRenderTarget(index, surface);
 }
 
 HRESULT D3D9Backend::setDepthStencil(D3D9SurfaceResource* depth) {
@@ -350,22 +354,79 @@ HRESULT D3D9Backend::createTexture(const D3D9SurfaceDesc* levels, UINT count,
     std::vector<std::unique_ptr<D3D9SurfaceResource>>& outputSurfaces) {
   auto texture = std::make_unique<D3D9TextureResource>();
   const auto& desc = levels[0];
+  Com<IDirect3DTexture9> tex2d;
   HRESULT hr = m_state->d3d->CreateTexture(desc.width, desc.height, count,
     (desc.renderTarget ? D3DUSAGE_RENDERTARGET : 0)
       | (desc.dynamic ? D3DUSAGE_DYNAMIC : 0), desc.format,
     desc.systemMemory ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT,
-    &texture->m_state->texture, nullptr);
-  if (hr != S_OK || !texture->m_state->texture) return FAILED(hr) ? hr : E_FAIL;
-  if (texture->m_state->texture->GetLevelCount() != count) return E_FAIL;
+    &tex2d, nullptr);
+  if (hr != S_OK || !tex2d) return FAILED(hr) ? hr : E_FAIL;
+  if (tex2d->GetLevelCount() != count) return E_FAIL;
   std::vector<std::unique_ptr<D3D9SurfaceResource>> surfaces;
   surfaces.reserve(count);
   for (UINT i = 0; i < count; ++i) {
     auto surface = std::make_unique<D3D9SurfaceResource>();
     surface->m_state->desc = levels[i];
-    hr = texture->m_state->texture->GetSurfaceLevel(i, &surface->m_state->surface);
+    hr = tex2d->GetSurfaceLevel(i, &surface->m_state->surface);
     if (hr != S_OK || !surface->m_state->surface) return FAILED(hr) ? hr : E_FAIL;
     surfaces.push_back(std::move(surface));
   }
+  texture->m_state->texture = tex2d.ptr();
+  outputSurfaces = std::move(surfaces);
+  output = std::move(texture);
+  return S_OK;
+}
+HRESULT D3D9Backend::createCubeTexture(const D3D9SurfaceDesc* levels, UINT mipLevels,
+    std::unique_ptr<D3D9TextureResource>& output,
+    std::vector<std::unique_ptr<D3D9SurfaceResource>>& outputSurfaces) {
+  auto texture = std::make_unique<D3D9TextureResource>();
+  const auto& desc = levels[0];
+  Com<IDirect3DCubeTexture9> cube;
+  HRESULT hr = m_state->d3d->CreateCubeTexture(desc.width, mipLevels,
+    (desc.renderTarget ? D3DUSAGE_RENDERTARGET : 0)
+      | (desc.dynamic ? D3DUSAGE_DYNAMIC : 0), desc.format,
+    desc.systemMemory ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT,
+    &cube, nullptr);
+  if (hr != S_OK || !cube) return FAILED(hr) ? hr : E_FAIL;
+  if (cube->GetLevelCount() != mipLevels) return E_FAIL;
+  std::vector<std::unique_ptr<D3D9SurfaceResource>> surfaces;
+  surfaces.reserve(size_t(mipLevels) * 6);
+  for (UINT face = 0; face < 6; ++face) {
+    for (UINT mip = 0; mip < mipLevels; ++mip) {
+      auto surface = std::make_unique<D3D9SurfaceResource>();
+      surface->m_state->desc = levels[face * mipLevels + mip];
+      hr = cube->GetCubeMapSurface(D3DCUBEMAP_FACES(face), mip, &surface->m_state->surface);
+      if (hr != S_OK || !surface->m_state->surface) return FAILED(hr) ? hr : E_FAIL;
+      surfaces.push_back(std::move(surface));
+    }
+  }
+  texture->m_state->texture = cube.ptr();
+  outputSurfaces = std::move(surfaces);
+  output = std::move(texture);
+  return S_OK;
+}
+HRESULT D3D9Backend::createVolumeTexture(const D3D9SurfaceDesc* levels, UINT mipLevels,
+    std::unique_ptr<D3D9TextureResource>& output,
+    std::vector<std::unique_ptr<D3D9SurfaceResource>>& outputSurfaces) {
+  auto texture = std::make_unique<D3D9TextureResource>();
+  const auto& desc = levels[0];
+  Com<IDirect3DVolumeTexture9> volTex;
+  HRESULT hr = m_state->d3d->CreateVolumeTexture(desc.width, desc.height, desc.depth, mipLevels,
+    desc.dynamic ? D3DUSAGE_DYNAMIC : 0, desc.format,
+    desc.systemMemory ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT,
+    &volTex, nullptr);
+  if (hr != S_OK || !volTex) return FAILED(hr) ? hr : E_FAIL;
+  if (volTex->GetLevelCount() != mipLevels) return E_FAIL;
+  std::vector<std::unique_ptr<D3D9SurfaceResource>> surfaces;
+  surfaces.reserve(mipLevels);
+  for (UINT mip = 0; mip < mipLevels; ++mip) {
+    auto surface = std::make_unique<D3D9SurfaceResource>();
+    surface->m_state->desc = levels[mip];
+    hr = volTex->GetVolumeLevel(mip, &surface->m_state->volume);
+    if (hr != S_OK || !surface->m_state->volume) return FAILED(hr) ? hr : E_FAIL;
+    surfaces.push_back(std::move(surface));
+  }
+  texture->m_state->texture = volTex.ptr();
   outputSurfaces = std::move(surfaces);
   output = std::move(texture);
   return S_OK;
@@ -398,6 +459,16 @@ static void copyRows(void* destination, UINT destinationPitch, const void* sourc
     std::memcpy(dst + size_t(row) * destinationPitch, src + size_t(row) * sourcePitch, bytes);
 }
 
+static void copySlices(void* destination, UINT dstPitch, UINT dstSlicePitch,
+                       const void* source, UINT srcPitch, UINT srcSlicePitch,
+                       UINT bytes, UINT rows, UINT slices) {
+  auto dst = static_cast<uint8_t*>(destination);
+  auto src = static_cast<const uint8_t*>(source);
+  for (UINT slice = 0; slice < slices; ++slice)
+    copyRows(dst + size_t(slice) * dstSlicePitch, dstPitch,
+             src + size_t(slice) * srcSlicePitch, srcPitch, bytes, rows);
+}
+
 HRESULT D3D9Backend::lockSurface(D3D9SurfaceResource& resource, const RECT* area,
                                DWORD flags, D3DLOCKED_RECT& output) {
   auto& state = *resource.m_state;
@@ -411,7 +482,7 @@ HRESULT D3D9Backend::lockSurface(D3D9SurfaceResource& resource, const RECT* area
   output = mapping;
   if (state.desc.systemData) {
     auto bytes = static_cast<uint8_t*>(state.desc.systemData);
-    output.pBits = bytes + size_t(state.area.top) * state.desc.systemPitch + size_t(state.area.left) * 4;
+    output.pBits = bytes + d3d9ByteOffset(state.desc.format, state.desc.systemPitch, state.area.left, state.area.top);
     output.Pitch = INT(state.desc.systemPitch);
   }
   return S_OK;
@@ -421,21 +492,110 @@ HRESULT D3D9Backend::unlockSurface(D3D9SurfaceResource& resource, bool upload) {
   auto& state = *resource.m_state;
   if (upload && state.desc.systemData && !state.readOnly) {
     auto bytes = static_cast<const uint8_t*>(state.desc.systemData)
-      + size_t(state.area.top) * state.desc.systemPitch + size_t(state.area.left) * 4;
+      + d3d9ByteOffset(state.desc.format, state.desc.systemPitch, state.area.left, state.area.top);
     copyRows(state.mapping.pBits, UINT(state.mapping.Pitch), bytes, state.desc.systemPitch,
-             UINT(state.area.right - state.area.left) * 4, UINT(state.area.bottom - state.area.top));
+             d3d9RowBytes(state.desc.format, UINT(state.area.right - state.area.left)),
+             d3d9RowCount(state.desc.format, UINT(state.area.bottom - state.area.top)));
   }
   const HRESULT hr = state.surface->UnlockRect();
   if (SUCCEEDED(hr)) state.locked = false;
   return hr;
 }
 
+HRESULT D3D9Backend::lockVolume(D3D9SurfaceResource& resource, const D3DBOX* box,
+                                DWORD flags, D3DLOCKED_BOX& output) {
+  auto& state = *resource.m_state;
+  D3DLOCKED_BOX mapping = {};
+  const HRESULT hr = state.volume->LockBox(&mapping, box, flags);
+  if (FAILED(hr)) return hr;
+  state.boxMapping = mapping;
+  state.box = box ? *box : D3DBOX{0, 0, state.desc.width, state.desc.height, 0, state.desc.depth};
+  state.locked = true;
+  state.readOnly = (flags & D3DLOCK_READONLY) != 0;
+  output = mapping;
+  if (state.desc.systemData) {
+    auto bytes = static_cast<uint8_t*>(state.desc.systemData)
+      + size_t(state.box.Front) * state.desc.systemSlicePitch
+      + d3d9ByteOffset(state.desc.format, state.desc.systemPitch, LONG(state.box.Left), LONG(state.box.Top));
+    output.pBits = bytes;
+    output.RowPitch = INT(state.desc.systemPitch);
+    output.SlicePitch = INT(state.desc.systemSlicePitch);
+  }
+  return S_OK;
+}
+
+HRESULT D3D9Backend::unlockVolume(D3D9SurfaceResource& resource, bool upload) {
+  auto& state = *resource.m_state;
+  if (upload && state.desc.systemData && !state.readOnly) {
+    auto bytes = static_cast<const uint8_t*>(state.desc.systemData)
+      + size_t(state.box.Front) * state.desc.systemSlicePitch
+      + d3d9ByteOffset(state.desc.format, state.desc.systemPitch, LONG(state.box.Left), LONG(state.box.Top));
+    copySlices(state.boxMapping.pBits, UINT(state.boxMapping.RowPitch), UINT(state.boxMapping.SlicePitch),
+               bytes, state.desc.systemPitch, state.desc.systemSlicePitch,
+               d3d9RowBytes(state.desc.format, state.box.Right - state.box.Left),
+               d3d9RowCount(state.desc.format, state.box.Bottom - state.box.Top),
+               state.box.Back - state.box.Front);
+  }
+  const HRESULT hr = state.volume->UnlockBox();
+  if (SUCCEEDED(hr)) state.locked = false;
+  return hr;
+}
+
+HRESULT D3D9Backend::copyVolume(D3D9SurfaceResource& destination, UINT dstX, UINT dstY, UINT dstZ,
+                                D3D9SurfaceResource& source, const D3DBOX& srcBox,
+                                const D3D9VolumeUpload* upload) {
+  auto& dst = *destination.m_state;
+  auto& src = *source.m_state;
+  if (src.desc.systemMemory && dst.desc.systemMemory)
+    return flush();
+  if (!src.desc.systemMemory || dst.desc.systemMemory)
+    return E_INVALIDARG;
+  if (upload || src.desc.systemData) {
+    D3DLOCKED_BOX mapping = {};
+    HRESULT hr = src.volume->LockBox(&mapping, &srcBox, 0);
+    if (FAILED(hr)) return hr;
+    const auto data = upload ? upload->data
+      : static_cast<const uint8_t*>(src.desc.systemData)
+        + size_t(srcBox.Front) * src.desc.systemSlicePitch
+        + d3d9ByteOffset(src.desc.format, src.desc.systemPitch, LONG(srcBox.Left), LONG(srcBox.Top));
+    const UINT rowPitch = upload ? upload->pitch : src.desc.systemPitch;
+    const UINT slicePitch = upload ? upload->slicePitch : src.desc.systemSlicePitch;
+    if (!mapping.pBits || mapping.RowPitch <= 0 || mapping.SlicePitch <= 0) {
+      src.volume->UnlockBox();
+      return E_FAIL;
+    }
+    copySlices(mapping.pBits, UINT(mapping.RowPitch), UINT(mapping.SlicePitch),
+               data, rowPitch, slicePitch,
+               d3d9RowBytes(src.desc.format, srcBox.Right - srcBox.Left),
+               d3d9RowCount(src.desc.format, srcBox.Bottom - srcBox.Top),
+               srcBox.Back - srcBox.Front);
+    hr = src.volume->UnlockBox();
+    if (FAILED(hr)) return hr;
+  }
+  return m_state->d3d->CopyNativeVolume(dst.volume.ptr(), dstX, dstY, dstZ, src.volume.ptr(), srcBox);
+}
+
 HRESULT D3D9Backend::readSurface(D3D9SurfaceResource& resource, std::vector<uint8_t>& output) {
   auto& state = *resource.m_state;
   const auto& desc = state.desc;
   if (!desc.renderTarget || desc.depthStencil || desc.systemMemory || state.locked
+      || (desc.format != D3DFMT_A8R8G8B8 && desc.format != D3DFMT_X8R8G8B8)
       || !desc.width || !desc.height || desc.width > UINT(INT_MAX / 4)
       || uint64_t(desc.width) * desc.height * 4 > SIZE_MAX) return E_INVALIDARG;
+  IDirect3DSurface9* sourceSurface = state.surface.ptr();
+  if (d3d9SampleCount(desc.multisampleType, desc.multisampleQuality) > 1) {
+    if (!state.resolve) {
+      Com<IDirect3DSurface9> resolve;
+      const HRESULT hr = m_state->d3d->CreateRenderTarget(desc.width, desc.height,
+        desc.format, D3DMULTISAMPLE_NONE, 0, FALSE, &resolve, nullptr);
+      if (hr != S_OK || !resolve) return FAILED(hr) ? hr : E_FAIL;
+      state.resolve = std::move(resolve);
+    }
+    const HRESULT resolved = m_state->d3d->StretchRect(state.surface.ptr(), nullptr,
+      state.resolve.ptr(), nullptr, D3DTEXF_NONE);
+    if (resolved != S_OK) return FAILED(resolved) ? resolved : E_FAIL;
+    sourceSurface = state.resolve.ptr();
+  }
   if (!state.readback) {
     Com<IDirect3DSurface9> readback;
     const HRESULT hr = m_state->d3d->CreateOffscreenPlainSurface(desc.width, desc.height,
@@ -443,7 +603,7 @@ HRESULT D3D9Backend::readSurface(D3D9SurfaceResource& resource, std::vector<uint
     if (hr != S_OK || !readback) return FAILED(hr) ? hr : E_FAIL;
     state.readback = std::move(readback);
   }
-  const HRESULT copied = m_state->d3d->GetRenderTargetData(state.surface.ptr(), state.readback.ptr());
+  const HRESULT copied = m_state->d3d->GetRenderTargetData(sourceSurface, state.readback.ptr());
   if (copied != S_OK) return FAILED(copied) ? copied : E_FAIL;
   // Allocate before locking; an allocation exception must not leave a map.
   const UINT row = desc.width * 4;
@@ -475,14 +635,15 @@ HRESULT D3D9Backend::copySurface(D3D9SurfaceResource& destination, const RECT& d
       HRESULT hr = src.surface->LockRect(&mapping, &sourceRect, 0);
       if (FAILED(hr)) return hr;
       const auto data = upload ? upload->data : static_cast<const uint8_t*>(src.desc.systemData)
-        + size_t(sourceRect.top) * src.desc.systemPitch + size_t(sourceRect.left) * 4;
+        + d3d9ByteOffset(src.desc.format, src.desc.systemPitch, sourceRect.left, sourceRect.top);
       const UINT pitch = upload ? upload->pitch : src.desc.systemPitch;
       if (!mapping.pBits || mapping.Pitch <= 0) {
         src.surface->UnlockRect();
         return E_FAIL;
       }
       copyRows(mapping.pBits, UINT(mapping.Pitch), data, pitch,
-               UINT(sourceRect.right - sourceRect.left) * 4, UINT(sourceRect.bottom - sourceRect.top));
+               d3d9RowBytes(src.desc.format, UINT(sourceRect.right - sourceRect.left)),
+               d3d9RowCount(src.desc.format, UINT(sourceRect.bottom - sourceRect.top)));
       hr = src.surface->UnlockRect();
       if (FAILED(hr)) return hr;
     }
@@ -518,12 +679,12 @@ HRESULT D3D9Backend::copySurface(D3D9SurfaceResource& destination, const RECT& d
   if (FAILED(hr)) return hr;
   hr = dst.surface->LockRect(&to, &destinationRect, 0);
   if (SUCCEEDED(hr)) {
-    const UINT bytes = UINT(sourceRect.right - sourceRect.left) * 4;
-    const UINT rows = UINT(sourceRect.bottom - sourceRect.top);
+    const UINT bytes = d3d9RowBytes(src.desc.format, UINT(sourceRect.right - sourceRect.left));
+    const UINT rows = d3d9RowCount(src.desc.format, UINT(sourceRect.bottom - sourceRect.top));
     copyRows(to.pBits, UINT(to.Pitch), from.pBits, UINT(from.Pitch), bytes, rows);
     if (dst.desc.systemData) {
       auto external = static_cast<uint8_t*>(dst.desc.systemData)
-        + size_t(destinationRect.top) * dst.desc.systemPitch + size_t(destinationRect.left) * 4;
+        + d3d9ByteOffset(dst.desc.format, dst.desc.systemPitch, destinationRect.left, destinationRect.top);
       copyRows(external, dst.desc.systemPitch, from.pBits, UINT(from.Pitch), bytes, rows);
     }
     hr = dst.surface->UnlockRect();

@@ -12,18 +12,53 @@ std::mutex adaptersMutex;
 std::unordered_map<HANDLE, dxvk::umd::Adapter9> adapters;
 uintptr_t nextAdapter = 1;
 
-// This is the subset implemented by the native DDI, rather than the larger
-// private DXVK renderer's caps. OpenAdapter exposes only this legacy profile.
-// In particular: one RT, static/dynamic 2D mip chains, no cube/volume/MSAA/instancing,
-// no autogen, shared resources or gamma. Plain BGRA surfaces support
-// ColorFill and filtered GPU-to-GPU StretchRect.
+// Native D3D9 DDI capability profile backed by DXVK: SM 3.0, 4-MRT, 32-bit
+// indices, instancing, 2D/cube/volume mip chains (including DXT and FP RT/tex),
+// and 2x/4x MSAA. Autogen mips, shared resources and gamma remain off.
+constexpr DWORD srgbColorRtOps = FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_VOLUMETEXTURE
+  | FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_OFFSCREENPLAIN
+  | FORMATOP_SRGBREAD | FORMATOP_SRGBWRITE;
+constexpr DWORD plainRtOps = FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_VOLUMETEXTURE
+  | FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_OFFSCREENPLAIN;
+constexpr DWORD floatRtOps = FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_VOLUMETEXTURE
+  | FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_OFFSCREENPLAIN | FORMATOP_VERTEXTEXTURE;
+constexpr DWORD texOnlyOps = FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_VOLUMETEXTURE
+  | FORMATOP_OFFSCREENPLAIN;
+constexpr DWORD dxtOps = FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_VOLUMETEXTURE
+  | FORMATOP_OFFSCREENPLAIN | FORMATOP_SRGBREAD;
+constexpr DWORD depthOps = FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH;
+// Bit 0 = NONMASKABLE (required when any MSAA bit is set), bit 1 = 2x, bit 3 = 4x.
+constexpr UINT msaaTypes = 0x000Bu;
+
 constexpr FORMATOP formats[] = {
-  {D3DDDIFMT_X8R8G8B8, FORMATOP_TEXTURE | FORMATOP_OFFSCREEN_RENDERTARGET
-    | FORMATOP_OFFSCREENPLAIN | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION | FORMATOP_MEMBEROFGROUP_ARGB, 0, 0, 0},
-  {D3DDDIFMT_A8R8G8B8, FORMATOP_TEXTURE | FORMATOP_OFFSCREEN_RENDERTARGET
-    | FORMATOP_OFFSCREENPLAIN | FORMATOP_MEMBEROFGROUP_ARGB, 0, 0, 0},
-  {D3DDDIFMT_D16, FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0},
-  {D3DDDIFMT_D24S8, FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0},
+  {D3DDDIFMT_X8R8G8B8, srgbColorRtOps | FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION
+    | FORMATOP_MEMBEROFGROUP_ARGB, msaaTypes, msaaTypes, 0},
+  {D3DDDIFMT_A8R8G8B8, srgbColorRtOps | FORMATOP_MEMBEROFGROUP_ARGB, msaaTypes, msaaTypes, 0},
+  {D3DDDIFMT_A8B8G8R8, srgbColorRtOps | FORMATOP_MEMBEROFGROUP_ARGB, 0, msaaTypes, 0},
+  {D3DDDIFMT_X8B8G8R8, srgbColorRtOps | FORMATOP_MEMBEROFGROUP_ARGB, 0, msaaTypes, 0},
+  {D3DDDIFMT_A2R10G10B10, plainRtOps | FORMATOP_MEMBEROFGROUP_ARGB, 0, msaaTypes, 0},
+  {D3DDDIFMT_A2B10G10R10, plainRtOps | FORMATOP_MEMBEROFGROUP_ARGB, 0, msaaTypes, 0},
+  {D3DDDIFMT_R5G6B5, plainRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_A1R5G5B5, plainRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_X1R5G5B5, texOnlyOps, 0, 0, 0},
+  {D3DDDIFMT_A4R4G4B4, plainRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_A8, texOnlyOps, 0, 0, 0},
+  {D3DDDIFMT_L8, texOnlyOps, 0, 0, 0},
+  {D3DDDIFMT_A8L8, texOnlyOps, 0, 0, 0},
+  {D3DDDIFMT_G16R16, plainRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_A16B16G16R16, plainRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_R16F, floatRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_G16R16F, floatRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_A16B16G16R16F, floatRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_R32F, floatRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_G32R32F, floatRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_A32B32G32R32F, floatRtOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_DXT1, dxtOps, 0, 0, 0},
+  {D3DDDIFMT_DXT3, dxtOps, 0, 0, 0},
+  {D3DDDIFMT_DXT5, dxtOps, 0, 0, 0},
+  {D3DDDIFMT_D16, depthOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_D24S8, depthOps, 0, msaaTypes, 0},
+  {D3DDDIFMT_D24X8, depthOps, 0, msaaTypes, 0},
 };
 constexpr D3DDDIQUERYTYPE queries[] = {
   D3DDDIQUERYTYPE_VCACHE, D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION,
@@ -31,7 +66,7 @@ constexpr D3DDDIQUERYTYPE queries[] = {
 };
 
 D3DCAPS9 nativeCaps() {
-  // The native resource path supports 2D textures and shader model 2.
+  // Native D3D9 profile: SM 3.0, 4-MRT, 32-bit indices, 16x anisotropy, 2D/cube/volume textures, MSAA.
   D3DCAPS9 caps = {};
   caps.DeviceType = D3DDEVTYPE_HAL;
   caps.Caps2 = D3DCAPS2_DYNAMICTEXTURES;
@@ -47,30 +82,44 @@ D3DCAPS9 nativeCaps() {
     | D3DPMISCCAPS_COLORWRITEENABLE | D3DPMISCCAPS_CLIPTLVERTS | D3DPMISCCAPS_TSSARGTEMP
     | D3DPMISCCAPS_BLENDOP | D3DPMISCCAPS_PERSTAGECONSTANT | D3DPMISCCAPS_SEPARATEALPHABLEND
     | D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_FOGANDSPECULARALPHA
+    | D3DPMISCCAPS_INDEPENDENTWRITEMASKS | D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS
+    | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING
     | dxvk::umd::d3d9DdiFogInFvf;
   caps.RasterCaps = D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_FOGVERTEX | D3DPRASTERCAPS_FOGTABLE
     | D3DPRASTERCAPS_MIPMAPLODBIAS | D3DPRASTERCAPS_FOGRANGE | D3DPRASTERCAPS_WFOG
     | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_COLORPERSPECTIVE | D3DPRASTERCAPS_SCISSORTEST
-    | D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS | D3DPRASTERCAPS_DEPTHBIAS;
+    | D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS | D3DPRASTERCAPS_DEPTHBIAS
+    | D3DPRASTERCAPS_ANISOTROPY;
   caps.ZCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL | D3DPCMPCAPS_LESSEQUAL
     | D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL | D3DPCMPCAPS_GREATEREQUAL | D3DPCMPCAPS_ALWAYS;
   caps.AlphaCmpCaps = caps.ZCmpCaps;
   caps.SrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR
     | D3DPBLENDCAPS_INVSRCCOLOR | D3DPBLENDCAPS_SRCALPHA | D3DPBLENDCAPS_INVSRCALPHA
     | D3DPBLENDCAPS_DESTALPHA | D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR
-    | D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT | D3DPBLENDCAPS_BLENDFACTOR;
+    | D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT
+    | D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA | D3DPBLENDCAPS_BLENDFACTOR;
   caps.DestBlendCaps = caps.SrcBlendCaps;
   caps.ShadeCaps = D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_SPECULARGOURAUDRGB
     | D3DPSHADECAPS_ALPHAGOURAUDBLEND | D3DPSHADECAPS_FOGGOURAUD;
   caps.TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_MIPMAP
+    | D3DPTEXTURECAPS_CUBEMAP | D3DPTEXTURECAPS_MIPCUBEMAP
+    | D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP
     | D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE | D3DPTEXTURECAPS_PROJECTED;
-  caps.TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR
-    | D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+  constexpr DWORD standardFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR
+    | D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR
+    | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+  caps.TextureFilterCaps = standardFilterCaps | D3DPTFILTERCAPS_MINFANISOTROPIC;
+  caps.CubeTextureFilterCaps = standardFilterCaps;
+  caps.VolumeTextureFilterCaps = standardFilterCaps;
   caps.TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR | D3DPTADDRESSCAPS_CLAMP
     | D3DPTADDRESSCAPS_BORDER | D3DPTADDRESSCAPS_INDEPENDENTUV | D3DPTADDRESSCAPS_MIRRORONCE;
+  caps.VolumeTextureAddressCaps = caps.TextureAddressCaps;
   caps.LineCaps = D3DLINECAPS_TEXTURE | D3DLINECAPS_ZTEST | D3DLINECAPS_BLEND | D3DLINECAPS_ALPHACMP | D3DLINECAPS_FOG;
   caps.MaxTextureWidth = caps.MaxTextureHeight = caps.MaxTextureAspectRatio = 16384;
-  caps.MaxTextureRepeat = 128; caps.MaxAnisotropy = 1; caps.MaxVertexW = 1e10f;
+  caps.MaxVolumeExtent = 2048;
+  caps.MaxTextureRepeat = 8192; caps.MaxAnisotropy = 16; caps.MaxVertexW = 1e10f;
+  caps.GuardBandLeft = caps.GuardBandTop = -32768.f;
+  caps.GuardBandRight = caps.GuardBandBottom = 32768.f;
   caps.StencilCaps = D3DSTENCILCAPS_KEEP | D3DSTENCILCAPS_ZERO | D3DSTENCILCAPS_REPLACE
     | D3DSTENCILCAPS_INCRSAT | D3DSTENCILCAPS_DECRSAT | D3DSTENCILCAPS_INVERT
     | D3DSTENCILCAPS_INCR | D3DSTENCILCAPS_DECR | D3DSTENCILCAPS_TWOSIDED;
@@ -85,20 +134,35 @@ D3DCAPS9 nativeCaps() {
     | D3DVTXPCAPS_TEXGEN_SPHEREMAP;
   caps.MaxActiveLights = dxvk::caps::MaxEnabledLights; caps.MaxUserClipPlanes = dxvk::caps::MaxClipPlanes;
   caps.MaxVertexBlendMatrices = 4; caps.MaxPointSize = 64.f;
-  caps.MaxPrimitiveCount = 65535; caps.MaxVertexIndex = 65534;
-  caps.MaxStreams = dxvk::caps::MaxStreams; caps.MaxStreamStride = 256;
-  caps.VertexShaderVersion = D3DVS_VERSION(2, 0); caps.PixelShaderVersion = D3DPS_VERSION(2, 0);
-  caps.MaxVertexShaderConst = dxvk::caps::MaxFloatConstantsVS; caps.PixelShader1xMaxValue = 8.f;
-  caps.DevCaps2 = D3DDEVCAPS2_STREAMOFFSET;
+  caps.MaxPrimitiveCount = dxvk::caps::MaxPrimitiveCount;
+  caps.MaxVertexIndex = dxvk::caps::MaxVertexIndex;
+  caps.MaxStreams = dxvk::caps::MaxStreams;
+  caps.MaxStreamStride = dxvk::caps::MaxStreamStride;
+  caps.VertexShaderVersion = D3DVS_VERSION(3, 0);
+  caps.PixelShaderVersion = D3DPS_VERSION(3, 0);
+  caps.MaxVertexShaderConst = dxvk::caps::MaxFloatConstantsVS;
+  caps.PixelShader1xMaxValue = 65504.f;
+  caps.DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES
+    | D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET;
   caps.NumberOfAdaptersInGroup = 1;
   caps.DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N
     | D3DDTCAPS_USHORT2N | D3DDTCAPS_USHORT4N | D3DDTCAPS_UDEC3 | D3DDTCAPS_DEC3N
     | D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4;
-  caps.NumSimultaneousRTs = 1;
-  caps.VS20Caps.NumTemps = 12; caps.VS20Caps.StaticFlowControlDepth = 1;
-  caps.PS20Caps.NumTemps = 12; caps.PS20Caps.StaticFlowControlDepth = 1;
-  caps.PS20Caps.NumInstructionSlots = 96;
-  caps.MaxVShaderInstructionsExecuted = caps.MaxPShaderInstructionsExecuted = 65535;
+  caps.NumSimultaneousRTs = dxvk::caps::MaxSimultaneousRenderTargets;
+  caps.VS20Caps.Caps = D3DVS20CAPS_PREDICATION;
+  caps.VS20Caps.DynamicFlowControlDepth = D3DVS20_MAX_DYNAMICFLOWCONTROLDEPTH;
+  caps.VS20Caps.NumTemps = D3DVS20_MAX_NUMTEMPS;
+  caps.VS20Caps.StaticFlowControlDepth = D3DVS20_MAX_STATICFLOWCONTROLDEPTH;
+  caps.PS20Caps.Caps = D3DPS20CAPS_ARBITRARYSWIZZLE | D3DPS20CAPS_GRADIENTINSTRUCTIONS
+    | D3DPS20CAPS_PREDICATION | D3DPS20CAPS_NODEPENDENTREADLIMIT | D3DPS20CAPS_NOTEXINSTRUCTIONLIMIT;
+  caps.PS20Caps.DynamicFlowControlDepth = D3DPS20_MAX_DYNAMICFLOWCONTROLDEPTH;
+  caps.PS20Caps.NumTemps = D3DPS20_MAX_NUMTEMPS;
+  caps.PS20Caps.StaticFlowControlDepth = D3DPS20_MAX_STATICFLOWCONTROLDEPTH;
+  caps.PS20Caps.NumInstructionSlots = D3DPS20_MAX_NUMINSTRUCTIONSLOTS;
+  caps.VertexTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR
+    | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+  caps.MaxVShaderInstructionsExecuted = caps.MaxPShaderInstructionsExecuted = 0xFFFFFFFFu;
+  caps.MaxVertexShader30InstructionSlots = caps.MaxPixelShader30InstructionSlots = 32768;
   return caps;
 }
 
@@ -123,6 +187,22 @@ HRESULT APIENTRY getCaps(HANDLE handle, const D3DDDIARG_GETCAPS* args) {
     if (!input.pData || input.DataSize != (queryCount ? sizeof(count) : count * sizeof(FORMATOP))) return E_INVALIDARG;
     if (queryCount) std::memcpy(input.pData, &count, sizeof(count));
     else std::memcpy(input.pData, available.data(), input.DataSize);
+    return S_OK;
+  }
+  if (input.Type == D3DDDICAPS_GETMULTISAMPLEQUALITYLEVELS) {
+    if (!input.pData || input.DataSize != sizeof(DDIMULTISAMPLEQUALITYLEVELSDATA)) return E_INVALIDARG;
+    auto& data = *static_cast<DDIMULTISAMPLEQUALITYLEVELSDATA*>(input.pData);
+    data.QualityLevels = 0;
+    for (const auto& entry : formats) {
+      if (entry.Format != data.Format) continue;
+      const UINT mask = data.Flip ? entry.FlipMsTypes : entry.BltMsTypes;
+      if (data.MsType == D3DDDIMULTISAMPLE_NONMASKABLE && (mask & 1u))
+        data.QualityLevels = 3; // 0 -> 1x, 1 -> 2x, 2 -> 4x (matches DXVK DecodeMultiSampleType)
+      else if (data.MsType >= D3DDDIMULTISAMPLE_2_SAMPLES && data.MsType <= D3DDDIMULTISAMPLE_16_SAMPLES
+          && (mask & (1u << (UINT(data.MsType) - 1))))
+        data.QualityLevels = 1;
+      break;
+    }
     return S_OK;
   }
   UINT size = 0;
