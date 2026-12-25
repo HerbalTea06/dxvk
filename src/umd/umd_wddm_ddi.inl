@@ -199,19 +199,28 @@ void APIENTRY createLayoutResource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATER
 }
 
 void APIENTRY checkCaptureFormat(D3D10DDI_HDEVICE h, DXGI_FORMAT format, UINT* out) {
-  if (format != DXGI_FORMAT_NV12) { checkDecoderFormatSupport(h, format, out); return; }
   auto device = get(h);
   if (!out) { device->error(E_INVALIDARG); return; }
-  UINT support = 0;
-  const HRESULT hr = device->backend->CheckFormatSupport(format, &support);
-  *out = dxvk::umd::nativeFormatCaps(format, support);
-  if (hr == S_OK && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && device->memory.available())
-    *out |= D3D11_1DDI_FORMAT_SUPPORT_CAPTURE;
-  if (hr == S_OK && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (device->video.profiles & formatProfiles(format)))
-    *out |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
-  if (hr == S_OK)
-    addVideoProcessorFormatSupport(device, format, out);
-  if (FAILED(hr)) device->error(hr);
+  if (format != DXGI_FORMAT_NV12) {
+    checkDecoderFormatSupport(h, format, out);
+  } else {
+    UINT support = 0;
+    const HRESULT hr = device->backend->CheckFormatSupport(format, &support);
+    *out = dxvk::umd::nativeFormatCaps(format, support);
+    if (hr == S_OK && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && device->memory.available())
+      *out |= D3D11_1DDI_FORMAT_SUPPORT_CAPTURE;
+    if (hr == S_OK && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) && (device->video.profiles & formatProfiles(format)))
+      *out |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+    if (hr == S_OK)
+      addVideoProcessorFormatSupport(device, format, out);
+    if (FAILED(hr)) { device->error(hr); return; }
+  }
+  if (!(*out & D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED)) {
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fs2 = {format, 0};
+    if (device->backend->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &fs2, sizeof(fs2)) == S_OK
+        && (fs2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD))
+      *out |= D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS;
+  }
 }
 
 template<typename Request>
