@@ -15,6 +15,14 @@ inline bool isD3D10Interface(UINT version) noexcept {
   return version == D3D10_0_DDI_INTERFACE_VERSION || version == D3D10_0_7_DDI_INTERFACE_VERSION;
 }
 
+inline D3D_FEATURE_LEVEL pipelineFeatureLevel(UINT flags) noexcept {
+  switch (D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(flags)) {
+    case D3D11DDI_3DPIPELINELEVEL_10_1: return D3D_FEATURE_LEVEL_10_1;
+    case D3D11DDI_3DPIPELINELEVEL_11_0: return D3D_FEATURE_LEVEL_11_0;
+    default: return D3D_FEATURE_LEVEL_10_0;
+  }
+}
+
 inline bool supportedNativeInterface(UINT interfaceVersion, UINT version, UINT flags) noexcept {
   bool supported = false;
   for (const UINT64 entry : nativeVersions)
@@ -29,8 +37,11 @@ inline bool supportedNativeInterface(UINT interfaceVersion, UINT version, UINT f
     | D3D11DDI_CREATEDEVICE_FLAG_SINGLETHREADED
     | D3D11DDI_CREATEDEVICE_FLAG_ENABLE_INCREASED_PRIORITY
     | D3D11DDI_CREATEDEVICE_FLAG_3DPIPELINESUPPORT_MASK;
+  const UINT level = D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(flags);
   return !(flags & ~allowed)
-      && D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(flags) == D3D11DDI_3DPIPELINELEVEL_10_0;
+      && (level == D3D11DDI_3DPIPELINELEVEL_10_0
+       || level == D3D11DDI_3DPIPELINELEVEL_10_1
+       || level == D3D11DDI_3DPIPELINELEVEL_11_0);
 }
 
 inline bool nativeDxgiUses1_1(UINT interfaceVersion, UINT version) noexcept {
