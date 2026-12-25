@@ -357,7 +357,9 @@ HRESULT D3D9Backend::createTexture(const D3D9SurfaceDesc* levels, UINT count,
   Com<IDirect3DTexture9> tex2d;
   HRESULT hr = m_state->d3d->CreateTexture(desc.width, desc.height, count,
     (desc.renderTarget ? D3DUSAGE_RENDERTARGET : 0)
-      | (desc.dynamic ? D3DUSAGE_DYNAMIC : 0), desc.format,
+      | (desc.depthStencil ? D3DUSAGE_DEPTHSTENCIL : 0)
+      | (desc.dynamic ? D3DUSAGE_DYNAMIC : 0)
+      | (desc.autogenMipmap ? D3DUSAGE_AUTOGENMIPMAP : 0), desc.format,
     desc.systemMemory ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT,
     &tex2d, nullptr);
   if (hr != S_OK || !tex2d) return FAILED(hr) ? hr : E_FAIL;
@@ -384,7 +386,8 @@ HRESULT D3D9Backend::createCubeTexture(const D3D9SurfaceDesc* levels, UINT mipLe
   Com<IDirect3DCubeTexture9> cube;
   HRESULT hr = m_state->d3d->CreateCubeTexture(desc.width, mipLevels,
     (desc.renderTarget ? D3DUSAGE_RENDERTARGET : 0)
-      | (desc.dynamic ? D3DUSAGE_DYNAMIC : 0), desc.format,
+      | (desc.dynamic ? D3DUSAGE_DYNAMIC : 0)
+      | (desc.autogenMipmap ? D3DUSAGE_AUTOGENMIPMAP : 0), desc.format,
     desc.systemMemory ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT,
     &cube, nullptr);
   if (hr != S_OK || !cube) return FAILED(hr) ? hr : E_FAIL;
@@ -412,7 +415,8 @@ HRESULT D3D9Backend::createVolumeTexture(const D3D9SurfaceDesc* levels, UINT mip
   const auto& desc = levels[0];
   Com<IDirect3DVolumeTexture9> volTex;
   HRESULT hr = m_state->d3d->CreateVolumeTexture(desc.width, desc.height, desc.depth, mipLevels,
-    desc.dynamic ? D3DUSAGE_DYNAMIC : 0, desc.format,
+    (desc.dynamic ? D3DUSAGE_DYNAMIC : 0)
+      | (desc.autogenMipmap ? D3DUSAGE_AUTOGENMIPMAP : 0), desc.format,
     desc.systemMemory ? D3DPOOL_SYSTEMMEM : D3DPOOL_DEFAULT,
     &volTex, nullptr);
   if (hr != S_OK || !volTex) return FAILED(hr) ? hr : E_FAIL;
@@ -433,6 +437,14 @@ HRESULT D3D9Backend::createVolumeTexture(const D3D9SurfaceDesc* levels, UINT mip
 }
 HRESULT D3D9Backend::setTexture(UINT stage, D3D9TextureResource* texture) {
   return m_state->d3d->SetTexture(stage, texture ? texture->m_state->texture.ptr() : nullptr);
+}
+HRESULT D3D9Backend::generateMipSubLevels(D3D9TextureResource& texture, D3DTEXTUREFILTERTYPE filter) {
+  auto* base = texture.m_state->texture.ptr();
+  if (!base) return E_INVALIDARG;
+  const HRESULT hr = base->SetAutoGenFilterType(filter);
+  if (FAILED(hr)) return hr;
+  base->GenerateMipSubLevels();
+  return status();
 }
 HRESULT D3D9Backend::setTextureStageState(UINT stage, D3DTEXTURESTAGESTATETYPE state, DWORD value) {
   return m_state->d3d->SetTextureStageState(stage, state, value);
