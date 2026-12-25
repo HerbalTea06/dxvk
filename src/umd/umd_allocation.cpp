@@ -183,6 +183,7 @@ void RuntimeAllocation::swapIdentity(RuntimeAllocation& other) {
   if (!surface) return;
   std::swap(surface->handle, other.surface->handle);
   std::swap(surface->layout, other.surface->layout);
+  std::swap(surface->resident, other.surface->resident);
   // The runtime rotates its resource-to-allocation associations at return.
 }
 void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb,
@@ -195,17 +196,19 @@ void RuntimeMemory::initialize(HANDLE rtDevice, const D3DDDI_DEVICECALLBACKS& cb
   device = rtDevice;
   dxgi = dxgiCallbacks;
   copyNode = copyNodeOrdinal;
-  if (allowPublish) {
-    callbacks.pfnRenderCb = cb.pfnRenderCb;
-    callbacks.pfnSignalSynchronizationObject2Cb = cb.pfnSignalSynchronizationObject2Cb;
+  const bool residencyReady = cb.pfnMakeResidentCb && cb.pfnEvictCb
+      && cb.pfnCreatePagingQueueCb && cb.pfnDestroyPagingQueueCb
+      && cb.pfnWaitForSynchronizationObjectFromCpuCb;
+  if (residencyReady) {
     callbacks.pfnCreatePagingQueueCb = cb.pfnCreatePagingQueueCb;
     callbacks.pfnDestroyPagingQueueCb = cb.pfnDestroyPagingQueueCb;
     callbacks.pfnWaitForSynchronizationObjectFromCpuCb = cb.pfnWaitForSynchronizationObjectFromCpuCb;
     callbacks.pfnMakeResidentCb = cb.pfnMakeResidentCb;
     callbacks.pfnEvictCb = cb.pfnEvictCb;
-    const bool residencyReady = !cb.pfnMakeResidentCb
-        || (cb.pfnEvictCb && cb.pfnCreatePagingQueueCb && cb.pfnDestroyPagingQueueCb
-            && cb.pfnWaitForSynchronizationObjectFromCpuCb);
+  }
+  if (allowPublish) {
+    callbacks.pfnRenderCb = cb.pfnRenderCb;
+    callbacks.pfnSignalSynchronizationObject2Cb = cb.pfnSignalSynchronizationObject2Cb;
     gpuPublish = cb.pfnRenderCb && cb.pfnSignalSynchronizationObject2Cb && residencyReady;
   }
   if (!dxgi) callbacks.pfnPresentCb = cb.pfnPresentCb;
@@ -331,6 +334,15 @@ HRESULT RuntimeMemory::release(const std::shared_ptr<VidmmSurface>& binding) {
   const HRESULT sourceResult = dropPublishSource(*binding);
   if (binding->owner != this) return sourceResult;
   if (FAILED(sourceResult)) hr = sourceResult;
+  const bool wasResident = std::exchange(binding->resident, false);
+  if (wasResident && binding->handle && device && callbacks.pfnEvictCb) {
+    D3DDDICB_EVICT evict = {};
+    evict.NumAllocations = 1;
+    evict.AllocationList = &binding->handle;
+    const HRESULT evictHr = callbacks.pfnEvictCb(device, &evict);
+    if (binding->owner != this) return evictHr;
+    if (FAILED(evictHr)) hr = evictHr;
+  }
   binding->owner = nullptr;
   binding->handle = 0;
   auto resource = std::exchange(binding->resource, nullptr);
@@ -741,8 +753,31 @@ HRESULT RuntimeMemory::createContext(const Live& live, HANDLE& selected, D3DDDIC
   }
   return S_OK;
 }
+HRESULT RuntimeMemory::ensureResident(VidmmSurface& binding, const Live& live) {
+  if (!available() || !live()) return DXGI_ERROR_DEVICE_REMOVED;
+  if (binding.resident || !binding.handle || !callbacks.pfnMakeResidentCb) return S_OK;
+  HRESULT hr = ensurePagingQueue();
+  if (binding.owner != this || !live()) return DXGI_ERROR_DEVICE_REMOVED;
+  if (hr != S_OK) return hr;
+  D3DDDI_MAKERESIDENT resident = {};
+  resident.hPagingQueue = paging.hPagingQueue;
+  resident.NumAllocations = 1;
+  resident.AllocationList = &binding.handle;
+  resident.Flags.CantTrimFurther = TRUE;
+  hr = callbacks.pfnMakeResidentCb(device, &resident);
+  if (binding.owner != this || !live()) return DXGI_ERROR_DEVICE_REMOVED;
+  if (hr == S_OK || hr == E_PENDING) {
+    binding.resident = true;
+    hr = waitPagingFence(resident.PagingFenceValue);
+    if (binding.owner != this || !live()) return DXGI_ERROR_DEVICE_REMOVED;
+  }
+  return hr;
+}
 HRESULT RuntimeMemory::present9(RuntimeAllocation& source, const Live& live) {
   HRESULT hr = ensureContext(live);
+  if (FAILED(hr)) return hr;
+  if (!source.surface) return E_INVALIDARG;
+  hr = ensureResident(*source.surface, live);
   if (FAILED(hr)) return hr;
   D3DDDICB_PRESENT request = {};
   request.hSrcAllocation = source.handle();
@@ -755,6 +790,9 @@ HRESULT RuntimeMemory::present(RuntimeAllocation& source, const DXGI_DDI_ARG_PRE
   if (FAILED(hr)) return hr;
   hr = waitForAcquire();
   if (hr != S_OK) return hr;
+  if (!source.surface) return E_INVALIDARG;
+  hr = ensureResident(*source.surface, live);
+  if (FAILED(hr)) return hr;
   DXGIDDICB_PRESENT present = {};
   present.hSrcAllocation = source.handle();
   present.hDstAllocation = destination;
