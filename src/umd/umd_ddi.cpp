@@ -3501,6 +3501,9 @@ HRESULT createDdiDevice(const dxvk::umd::AdapterIdentity& adapter, D3D10DDIARG_C
   auto device = owner.get();
   device->runtime = native->hRTCoreLayer;
   device->nativeTable11 = isD3D11;
+  device->featureLevel = isD3D11
+    ? dxvk::umd::pipelineFeatureLevel(native->Flags)
+    : D3D_FEATURE_LEVEL_10_0;
   device->scanoutGamma = adapter.scanoutGamma;
   if constexpr (isD3D11) device->callbacks11 = callbacks;
   else device->callbacks10 = callbacks;
