@@ -93,7 +93,7 @@ struct D3D9SurfaceDesc {
   D3DMULTISAMPLE_TYPE multisampleType = D3DMULTISAMPLE_NONE;
   UINT multisampleQuality = 0;
   bool renderTarget = false, depthStencil = false, systemMemory = false, lockable = true;
-  bool dynamic = false;
+  bool dynamic = false, autogenMipmap = false;
   void* systemData = nullptr;
   UINT systemPitch = 0, systemSlicePitch = 0;
 };
@@ -229,6 +229,7 @@ public:
                               std::unique_ptr<D3D9TextureResource>& texture,
                               std::vector<std::unique_ptr<D3D9SurfaceResource>>& surfaces);
   HRESULT setTexture(UINT stage, D3D9TextureResource* texture);
+  HRESULT generateMipSubLevels(D3D9TextureResource& texture, D3DTEXTUREFILTERTYPE filter);
   HRESULT setTextureStageState(UINT stage, D3DTEXTURESTAGESTATETYPE state, DWORD value);
   HRESULT setSamplerState(UINT stage, D3DSAMPLERSTATETYPE state, DWORD value);
   HRESULT setRenderTarget(UINT index, D3D9SurfaceResource* target);

@@ -59,7 +59,7 @@ struct Resource {
   UINT bufferLockOffset = 0, bufferLockBytes = 0;
   // Member order releases mip surfaces before their owning texture.
   std::unique_ptr<dxvk::umd::D3D9TextureResource> texture;
-  bool cubeMap = false, volume = false;
+  bool cubeMap = false, volume = false, autogenMipmap = false;
   UINT mipLevels = 0;
   std::vector<Surface> surfaces;
   D3DDDIFORMAT videoFormat = D3DDDIFMT_UNKNOWN;
@@ -197,8 +197,6 @@ dxvk::umd::ProcessStorage<std::mutex> devicesMutexLifetime;
 auto& devicesMutex = devicesMutexLifetime.get();
 dxvk::umd::ProcessStorage<std::unordered_map<HANDLE, std::shared_ptr<Device>>> devicesLifetime;
 auto& devices = devicesLifetime.get();
-dxvk::umd::ProcessStorage<std::unordered_map<HANDLE, std::shared_ptr<Device>>> runtimeDevicesLifetime;
-auto& runtimeDevices = runtimeDevicesLifetime.get();
 uintptr_t nextHandle = 1;
 
 // Serialize the device before inspecting its private handles. A runtime
@@ -276,7 +274,7 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
       std::find(std::begin(dxvk::umd::dxva9Formats), std::end(dxvk::umd::dxva9Formats), input.Format) != std::end(dxvk::umd::dxva9Formats))
     return operation(handle, [&](Device& device) { return createVideoResource9(device, input, args); });
   const bool buffer = input.Flags.VertexBuffer || input.Flags.IndexBuffer;
-  if (input.Flags.Value & ~(buffer ? UINT(0x21800cc) : UINT(0x71087))) return E_INVALIDARG;
+  if (input.Flags.Value & ~(buffer ? UINT(0x21800cc) : UINT(0x71097))) return E_INVALIDARG;
   if (buffer && (bool(input.Flags.VertexBuffer) == bool(input.Flags.IndexBuffer) || input.SurfCount != 1))
     return E_INVALIDARG;
   // This hint describes vertex buffers. The system D3D8 runtime also supplies
@@ -290,6 +288,7 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
   const bool volume = input.Flags.Volume != 0;
   const bool texture = input.Flags.Texture != 0 || cube || volume;
   const bool dynamic = input.Flags.Dynamic != 0;
+  const bool autogenMipmap = input.Flags.AutogenMipmap != 0;
   // DiscardRenderTarget permits dropping old pixels; retaining them is valid.
   // The runtime supplies this hint for color and depth/stencil buffers. It does
   // not imply primary ownership, sharing, or a different allocation contract.
@@ -297,7 +296,8 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
   if (cube && (volume || depth)) return E_INVALIDARG;
   if (volume && (target || depth)) return E_INVALIDARG;
   if (!buffer && dynamic && (!texture || target || depth)) return E_INVALIDARG;
-  if (depth && (target || texture || input.SurfCount != 1)) return E_INVALIDARG;
+  if (depth && (target || cube || volume || (texture && input.MipLevels != 1) || input.SurfCount != 1))
+    return E_INVALIDARG;
   if (input.Flags.NotLockable && !target && !texture && !buffer && !depth) return E_INVALIDARG;
   const UINT sampleCount = dxvk::umd::d3d9SampleCount(
     static_cast<D3DMULTISAMPLE_TYPE>(input.MultisampleType), input.MultisampleQuality);
@@ -308,6 +308,7 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
       && input.Pool != D3DDDIPOOL_LOCALVIDMEM && input.Pool != D3DDDIPOOL_NONLOCALVIDMEM)
     return E_INVALIDARG;
   if ((target || depth) && input.Pool == D3DDDIPOOL_SYSTEMMEM) return E_INVALIDARG;
+  if (autogenMipmap && (!texture || depth || input.MipLevels != 1)) return E_INVALIDARG;
   if (texture && (!input.MipLevels || input.MipLevels > 32
       || input.SurfCount != (cube ? input.MipLevels * 6 : input.MipLevels)
       || (input.Flags.NotLockable && input.Pool == D3DDDIPOOL_SYSTEMMEM))) return E_INVALIDARG;
@@ -363,6 +364,7 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
       desc.renderTarget = target; desc.systemMemory = input.Pool == D3DDDIPOOL_SYSTEMMEM;
       desc.depthStencil = depth;
       desc.dynamic = dynamic;
+      desc.autogenMipmap = autogenMipmap && !desc.systemMemory;
       desc.lockable = !depth && sampleCount == 1 && !input.Flags.NotLockable
         && (!texture || desc.systemMemory || dynamic);
       if (!desc.width || !desc.height || !desc.depth
@@ -408,6 +410,7 @@ HRESULT APIENTRY createResource(HANDLE handle, D3DDDIARG_CREATERESOURCE* args) {
       resource->runtime = input.hResource;
       resource->cubeMap = cube;
       resource->volume = volume;
+      resource->autogenMipmap = autogenMipmap && input.Pool != D3DDDIPOOL_SYSTEMMEM;
       resource->mipLevels = texture ? input.MipLevels : 0;
       resource->surfaces.reserve(descriptions.size());
       if (buffer) {
@@ -726,14 +729,17 @@ HRESULT APIENTRY lockResource(HANDLE handle, D3DDDIARG_LOCK* args) {
       if (input.SubResourceIndex || input.Flags.Value & ~UINT(0x39f) || item.bufferLocked
           || (input.Flags.MightDrawFromLocked && !item.bufferDesc.mightDrawFromLocked)
           || bool(input.Flags.NotifyOnly) != bool(item.bufferDesc.systemData)
-          || !item.bufferDesc.lockable || (input.Flags.ReadOnly && item.bufferDesc.writeOnly)
-          || (input.Flags.NoOverwrite && input.Flags.Discard) || (input.Flags.Discard && input.Flags.ReadOnly)
-          || ((input.Flags.NoOverwrite || input.Flags.Discard) && !item.bufferDesc.dynamic)) return E_INVALIDARG;
+          || !item.bufferDesc.lockable || (input.Flags.ReadOnly && item.bufferDesc.writeOnly)) return E_INVALIDARG;
       const UINT offset = input.Flags.RangeValid ? input.Range.Offset : 0;
       const UINT bytes = input.Flags.RangeValid ? input.Range.Size : item.bufferDesc.bytes;
       if (!bytes || uint64_t(offset) + bytes > item.bufferDesc.bytes) return E_INVALIDARG;
+      // Match D3D9 semantics: NOOVERWRITE takes precedence over DISCARD, and
+      // both are ignored on non-dynamic buffers (e.g. Unigine passes DISCARD | NOOVERWRITE).
+      const bool discard = input.Flags.Discard && !input.Flags.NoOverwrite && !input.Flags.ReadOnly
+        && item.bufferDesc.dynamic;
+      const bool noOverwrite = input.Flags.NoOverwrite && item.bufferDesc.dynamic;
       const DWORD flags = (input.Flags.ReadOnly ? D3DLOCK_READONLY : 0)
-        | (input.Flags.Discard ? D3DLOCK_DISCARD : 0) | (input.Flags.NoOverwrite ? D3DLOCK_NOOVERWRITE : 0)
+        | (discard ? D3DLOCK_DISCARD : 0) | (noOverwrite ? D3DLOCK_NOOVERWRITE : 0)
         | (input.Flags.DoNotWait ? D3DLOCK_DONOTWAIT : 0);
       void* data = nullptr;
       const HRESULT hr = result(device.backend->lockBuffer(*item.buffer, offset, bytes, flags, data));
@@ -880,6 +886,30 @@ HRESULT APIENTRY setTexture(HANDLE handle, UINT stage, HANDLE token) {
     const HRESULT hr = result(device.backend->setTexture(stage, token ? entry->second->texture.get() : nullptr));
     if (SUCCEEDED(hr)) device.boundTextures[slot] = token;
     return hr;
+  });
+}
+
+HRESULT APIENTRY generateMipSubLevels(HANDLE handle, const D3DDDIARG_GENERATEMIPSUBLEVELS* args) {
+  if (!args || !args->hResource) return E_INVALIDARG;
+  const auto input = *args;
+  D3DTEXTUREFILTERTYPE filter = D3DTEXF_LINEAR;
+  switch (input.Filter) {
+    case D3DDDITEXF_NONE:
+    case D3DDDITEXF_LINEAR:        filter = D3DTEXF_LINEAR; break;
+    case D3DDDITEXF_POINT:         filter = D3DTEXF_POINT; break;
+    case D3DDDITEXF_ANISOTROPIC:   filter = D3DTEXF_ANISOTROPIC; break;
+    case D3DDDITEXF_PYRAMIDALQUAD: filter = D3DTEXF_PYRAMIDALQUAD; break;
+    case D3DDDITEXF_GAUSSIANQUAD:  filter = D3DTEXF_GAUSSIANQUAD; break;
+    default: return E_INVALIDARG;
+  }
+  return operation(handle, [&](Device& device) {
+    const auto entry = device.resources.find(input.hResource);
+    if (entry == device.resources.end() || !entry->second->texture || !entry->second->autogenMipmap
+        || entry->second->surfaces[0].desc.systemMemory)
+      return E_INVALIDARG;
+    for (const auto& level : entry->second->surfaces)
+      if (level.locked) return E_INVALIDARG;
+    return result(device.backend->generateMipSubLevels(*entry->second->texture, filter));
   });
 }
 
@@ -1871,12 +1901,6 @@ HRESULT APIENTRY drawIndexedPrimitive(HANDLE handle, const D3DDDIARG_DRAWINDEXED
   });
 }
 
-void releaseRuntime(const std::shared_ptr<Device>& owner) {
-  std::lock_guard<std::mutex> lock(devicesMutex);
-  const auto entry = runtimeDevices.find(owner->runtime);
-  if (entry != runtimeDevices.end() && entry->second == owner) runtimeDevices.erase(entry);
-}
-
 HRESULT APIENTRY flush(HANDLE handle) {
   return operation(handle, [](Device& device) { return device.backend->flush(); });
 }
@@ -1893,9 +1917,7 @@ HRESULT APIENTRY destroyDevice(HANDLE handle) {
     owner->busy = true;
     devices.erase(entry);
   }
-  const HRESULT hr = owner->close();
-  releaseRuntime(owner);
-  return hr;
+  return owner->close();
 }
 }
 
@@ -1917,14 +1939,10 @@ HRESULT dxvk::umd::createAdapterDevice9(const Adapter9& adapter,
   if (cb.pfnEscapeCb && cb.pfnRenderCb)
     owner->video = {adapter.runtime, input.hDevice, cb.pfnEscapeCb, cb.pfnCreateContextCb,
       cb.pfnDestroyContextCb, cb.pfnRenderCb, adapter.videoProfiles};
-  {
-    std::lock_guard<std::mutex> lock(devicesMutex);
-    if (!runtimeDevices.emplace(owner->runtime, owner).second) return E_INVALIDARG;
-  }
   struct Guard {
     std::shared_ptr<Device> owner;
     bool published = false;
-    ~Guard() { if (!published) { owner->close(); releaseRuntime(owner); } }
+    ~Guard() { if (!published) owner->close(); }
   } guard{owner};
   owner->memory.initialize(owner->runtime, cb, nullptr);
   const HRESULT hr = result(D3D9Backend::create(adapter.luid, owner->backend));
@@ -1953,6 +1971,7 @@ HRESULT dxvk::umd::createAdapterDevice9(const Adapter9& adapter,
   table.pfnLock = lockResource;
   table.pfnUnlock = unlockResource;
   table.pfnSetTexture = setTexture;
+  table.pfnGenerateMipSubLevels = generateMipSubLevels;
   table.pfnSetTextureStageState = setTextureStageState;
   table.pfnTexBlt = texBlt;
   table.pfnCreateVertexShaderDecl = createVertexDeclaration;
