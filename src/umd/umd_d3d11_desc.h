@@ -1,7 +1,7 @@
 #pragma once
 #include "umd_ddi.h"
 #include "umd_uav_texture_policy.h"
-#include <d3d11.h>
+#include <d3d11_1.h>
 
 namespace dxvk::umd {
 
@@ -148,6 +148,29 @@ inline D3D11_BLEND_DESC blend11Desc(const Desc& native) {
     target.SrcBlendAlpha = static_cast<D3D11_BLEND>(source.SrcBlendAlpha);
     target.DestBlendAlpha = static_cast<D3D11_BLEND>(source.DestBlendAlpha);
     target.BlendOpAlpha = static_cast<D3D11_BLEND_OP>(source.BlendOpAlpha);
+    target.RenderTargetWriteMask = source.RenderTargetWriteMask;
+  }
+  return out;
+}
+
+inline D3D11_BLEND_DESC1 blend11_1Desc(const D3D11_1_DDI_BLEND_DESC& native) {
+  static_assert(UINT(D3D11_1_DDI_LOGIC_OP_CLEAR) == UINT(D3D11_LOGIC_OP_CLEAR)
+    && UINT(D3D11_1_DDI_LOGIC_OP_OR_INVERTED) == UINT(D3D11_LOGIC_OP_OR_INVERTED));
+  D3D11_BLEND_DESC1 out = {};
+  out.AlphaToCoverageEnable = native.AlphaToCoverageEnable;
+  out.IndependentBlendEnable = native.IndependentBlendEnable;
+  for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+    const auto& source = native.RenderTarget[native.IndependentBlendEnable ? i : 0];
+    auto& target = out.RenderTarget[i];
+    target.BlendEnable = source.BlendEnable;
+    target.LogicOpEnable = source.LogicOpEnable;
+    target.SrcBlend = static_cast<D3D11_BLEND>(source.SrcBlend);
+    target.DestBlend = static_cast<D3D11_BLEND>(source.DestBlend);
+    target.BlendOp = static_cast<D3D11_BLEND_OP>(source.BlendOp);
+    target.SrcBlendAlpha = static_cast<D3D11_BLEND>(source.SrcBlendAlpha);
+    target.DestBlendAlpha = static_cast<D3D11_BLEND>(source.DestBlendAlpha);
+    target.BlendOpAlpha = static_cast<D3D11_BLEND_OP>(source.BlendOpAlpha);
+    target.LogicOp = static_cast<D3D11_LOGIC_OP>(source.LogicOp);
     target.RenderTargetWriteMask = source.RenderTargetWriteMask;
   }
   return out;

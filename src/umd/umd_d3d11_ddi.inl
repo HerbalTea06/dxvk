@@ -116,8 +116,22 @@ void APIENTRY createBlend10_1(D3D10DDI_HDEVICE h, const Desc* args,
   if (!args) { device->error(E_INVALIDARG); return; }
   if constexpr (std::is_same_v<Desc, D3D11_1_DDI_BLEND_DESC>) {
     const UINT count = args->IndependentBlendEnable ? 8 : 1;
+    bool usesLogicOp = false;
     for (UINT i = 0; i < count; ++i) {
-      if (args->RenderTarget[i].LogicOpEnable) { device->error(DXGI_ERROR_UNSUPPORTED); return; }
+      if (args->RenderTarget[i].LogicOpEnable) { usesLogicOp = true; break; }
+    }
+    if (usesLogicOp) {
+      const auto desc = dxvk::umd::blend11_1Desc(*args);
+      const HRESULT hr = createViewStorage<BlendState>(device, out.pDrvPrivate, [&](BlendState& blend) {
+        ComPtr<ID3D11Device1> backend1;
+        ComPtr<ID3D11BlendState1> blend1;
+        HRESULT res = device->backend.As(&backend1);
+        if (SUCCEEDED(res)) res = backend1->CreateBlendState1(&desc, &blend1);
+        if (SUCCEEDED(res)) blend.backend = blend1;
+        return res;
+      });
+      device->error(hr);
+      return;
     }
   }
   const auto desc = dxvk::umd::blend11Desc(*args);
@@ -312,9 +326,13 @@ void APIENTRY clearUnorderedFloat(D3D10DDI_HDEVICE h, D3D11DDI_HUNORDEREDACCESSV
   if (!view || view->owner != device || !view->backend || !values) { device->error(E_INVALIDARG); return; }
   device->context->ClearUnorderedAccessViewFloat(view->backend.Get(), values);
 }
+inline UINT unorderedSlotLimit(const Device* device) noexcept {
+  return device->featureLevel >= D3D_FEATURE_LEVEL_11_1
+    ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+}
 bool unorderedBindings(Device* device, UINT start, UINT count, const D3D11DDI_HUNORDEREDACCESSVIEW* objects,
-    const UINT* initialCounts, std::array<ID3D11UnorderedAccessView*, D3D11_PS_CS_UAV_REGISTER_COUNT>& output) {
-  constexpr UINT slots = D3D11_PS_CS_UAV_REGISTER_COUNT;
+    const UINT* initialCounts, std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT>& output) {
+  const UINT slots = unorderedSlotLimit(device);
   if (start > slots || count > slots - start || (count && !objects)) return false;
   for (UINT i = 0; i < count; ++i) {
     auto view = get(objects[i]);
@@ -327,7 +345,7 @@ bool unorderedBindings(Device* device, UINT start, UINT count, const D3D11DDI_HU
 void APIENTRY setUnorderedViews(D3D10DDI_HDEVICE h, UINT start, UINT count,
     const D3D11DDI_HUNORDEREDACCESSVIEW* objects, const UINT* initialCounts) {
   auto device = get(h);
-  std::array<ID3D11UnorderedAccessView*, D3D11_PS_CS_UAV_REGISTER_COUNT> views{};
+  std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT> views{};
   if (!unorderedBindings(device, start, count, objects, initialCounts, views)) { device->error(E_INVALIDARG); return; }
   device->context->CSSetUnorderedAccessViews(start, count, views.data() + start, initialCounts);
 }
@@ -336,8 +354,8 @@ void APIENTRY setRenderTargets11(D3D10DDI_HDEVICE h, const D3D10DDI_HRENDERTARGE
     const D3D11DDI_HUNORDEREDACCESSVIEW* unordered, const UINT* initialCounts,
     UINT start, UINT unorderedCount, UINT rangeStart, UINT rangeSize) {
   auto device = get(h); RenderTargetBindings bindings;
-  std::array<ID3D11UnorderedAccessView*, D3D11_PS_CS_UAV_REGISTER_COUNT> views{};
-  constexpr UINT slots = D3D11_PS_CS_UAV_REGISTER_COUNT;
+  std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT> views{};
+  const UINT slots = unorderedSlotLimit(device);
   const HRESULT hr = renderTargetBindings(device, targets, count, clear, depth, bindings);
   if (FAILED(hr) || ((unorderedCount || rangeSize) && start < count) || rangeStart > slots || rangeSize > slots - rangeStart
       || !unorderedBindings(device, start, unorderedCount, unordered, initialCounts, views)) {
@@ -345,7 +363,7 @@ void APIENTRY setRenderTargets11(D3D10DDI_HDEVICE h, const D3D10DDI_HRENDERTARGE
   }
   const auto path = dxvk::umd::outputMergerBindPath(device->featureLevel >= D3D_FEATURE_LEVEL_11_0, views);
   if (path == dxvk::umd::OutputMergerBindPath::UnsupportedUav) { device->error(E_INVALIDARG); return; }
-  std::array<UINT, slots> counters; counters.fill(UINT(-1));
+  std::array<UINT, D3D11_1_UAV_SLOT_COUNT> counters; counters.fill(UINT(-1));
   if (initialCounts) for (UINT i = 0; i < unorderedCount; ++i) counters[start + i] = initialCounts[i];
   // DDI binds the whole state. RangeStart/RangeSize are optimization hints;
   // omitted bindings are NULL, including a tail cleared with zero hints.
