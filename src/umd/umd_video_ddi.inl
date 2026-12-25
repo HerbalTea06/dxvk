@@ -96,6 +96,10 @@ void APIENTRY checkDecoderFormatSupport(D3D10DDI_HDEVICE h, DXGI_FORMAT format, 
   if (device->video.profiles & formatProfiles(format))
     *support |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
   addVideoProcessorFormatSupport(device, format, support);
+  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fs2 = {format, 0};
+  if (device->backend->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &fs2, sizeof(fs2)) == S_OK
+      && (fs2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP))
+    *support |= D3D11_1DDI_FORMAT_SUPPORT_OUTPUT_MERGER_LOGIC_OP;
 }
 void APIENTRY decodeProfileCount(D3D10DDI_HDEVICE h, UINT* count) {
   if (!count) { get(h)->error(E_INVALIDARG); return; }
