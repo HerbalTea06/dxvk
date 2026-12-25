@@ -286,7 +286,8 @@ bool decodeShader11(ShaderStage stage, const uint32_t* code, size_t words, Shade
   for (size_t offset = 2; offset < words;) {
     const uint32_t opcode = code[offset] & 0x7ff;
     uint32_t length = (code[offset] >> 24) & 0x7f;
-    if (opcode == 107 || opcode == 112 || opcode > (version == 0x50 ? 206u : version == 0x41 ? 111u : 106u)) return false;
+    if (opcode == 107 || opcode == 112 || opcode == 209
+        || opcode > (version == 0x50 ? 217u : version == 0x41 ? 111u : 106u)) return false;
     if (opcode == uint32_t(dxbc::OpCode::eCustomData)) {
       if (words - offset < 2) return false;
       length = code[offset + 1];
