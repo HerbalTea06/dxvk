@@ -33,6 +33,7 @@
 #include "umd_d3d11_desc.h"
 #include "umd_input_format.h"
 #include "umd_private_children.h"
+#include "umd_process_storage.h"
 #include "umd_video_frame.h"
 
 #include <wrl/client.h>
@@ -177,8 +178,10 @@ struct DeviceRecord {
   DevicePhase phase;
   std::shared_ptr<Device> owner;
 };
-std::mutex deviceStorageMutex;
-std::unordered_map<void*, DeviceRecord> deviceStorage;
+dxvk::umd::ProcessStorage<std::mutex> deviceStorageMutexLifetime;
+auto& deviceStorageMutex = deviceStorageMutexLifetime.get();
+dxvk::umd::ProcessStorage<std::unordered_map<void*, DeviceRecord>> deviceStorageLifetime;
+auto& deviceStorage = deviceStorageLifetime.get();
 
 void releaseDeviceStorage(void* storage, const std::shared_ptr<Device>& owner) {
   std::lock_guard<std::mutex> lock(deviceStorageMutex);
@@ -335,8 +338,10 @@ struct ResourceRecord {
   ResourcePhase phase;
   std::shared_ptr<const char> reservation;
 };
-std::mutex resourceStorageMutex;
-std::unordered_map<void*, ResourceRecord> resourceStorage;
+dxvk::umd::ProcessStorage<std::mutex> resourceStorageMutexLifetime;
+auto& resourceStorageMutex = resourceStorageMutexLifetime.get();
+dxvk::umd::ProcessStorage<std::unordered_map<void*, ResourceRecord>> resourceStorageLifetime;
+auto& resourceStorage = resourceStorageLifetime.get();
 struct ComRetirement final : dxvk::umd::RuntimeService::Retirement {
   std::array<ComPtr<IUnknown>, 7> references;
   void release() noexcept override {
@@ -453,8 +458,10 @@ struct Query : Child {
   bool retired = false;
 };
 struct RegisteredChildPrivate { uintptr_t reserved; };
-dxvk::umd::PrivateChildren<Query, dxvk::umd::RuntimeService> queryStorage;
-dxvk::umd::PrivateChildren<InputLayout, dxvk::umd::RuntimeService> layoutStorage;
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<Query, dxvk::umd::RuntimeService>> queryStorageLifetime;
+auto& queryStorage = queryStorageLifetime.get();
+dxvk::umd::ProcessStorage<dxvk::umd::PrivateChildren<InputLayout, dxvk::umd::RuntimeService>> layoutStorageLifetime;
+auto& layoutStorage = layoutStorageLifetime.get();
 
 template<typename Object, typename Registry, typename Create>
 HRESULT createRegisteredChild(Device* device, Registry& registry, void* storage, Create&& create) {
