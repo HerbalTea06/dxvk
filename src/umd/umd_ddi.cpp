@@ -300,6 +300,12 @@ struct Resource {
   D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE decoderBuffer = D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN;
   DXGI_FORMAT nativeFormat = DXGI_FORMAT_UNKNOWN;
   ComPtr<ID3D11Resource> backend;
+  // Non-owning cached view of backend when created as a buffer, avoiding
+  // per-bind QueryInterface/GetDesc on hot constant/vertex/index paths.
+  ID3D11Buffer* buffer = nullptr;
+  UINT bufferByteWidth = 0;
+  UINT bufferBindFlags = 0;
+  UINT bufferMiscFlags = 0;
   // Present callbacks can destroy and reclaim the runtime's Resource bytes.
   // A local Present owner keeps this allocation and readback alive separately.
   std::shared_ptr<PresentSurface> present;
@@ -328,6 +334,7 @@ struct ResourceRetirement final : dxvk::umd::RuntimeService::Retirement {
     // reference, not with this resource. An opened allocation is never
     // deallocated here in any case -- it belongs to the process that made it.
     resource->shared.reset();
+    resource->buffer = nullptr;
     resource->backend.Reset();
     if (FAILED(hr) && !device->retired) device->error(hr);
   }
@@ -400,6 +407,9 @@ struct Shader : Child {
   ComPtr<ID3D11ClassLinkage> linkage;
   std::optional<dxvk::umd::ShaderCode11> native11;
   dxvk::umd::ShaderStreamOutput11 nativeStream;
+  std::vector<dxvk::umd::ShaderIo11> compiledInputs;
+  std::vector<dxvk::umd::ShaderIo11> compiledOutputs;
+  std::vector<dxvk::umd::ShaderIo11> compiledPatch;
   std::vector<unsigned char> compiledNative11;
   std::vector<unsigned char> passthroughSource;
   bool withStreamOutput = false;
@@ -966,6 +976,12 @@ HRESULT createResourceData(Device* device,
                          | ((args->MapFlags & D3D10_DDI_CPU_ACCESS_WRITE) ? D3D11_CPU_ACCESS_WRITE : 0);
       ComPtr<ID3D11Buffer> buffer;
       hr = device->backend->CreateBuffer(&desc, data, &buffer);
+      if (hr == S_OK && buffer) {
+        resource->buffer = buffer.Get();
+        resource->bufferByteWidth = desc.ByteWidth;
+        resource->bufferBindFlags = desc.BindFlags;
+        resource->bufferMiscFlags = desc.MiscFlags;
+      }
       resource->backend = buffer;
     } else if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) {
       ComPtr<ID3D11Texture1D> texture;
@@ -1962,16 +1978,15 @@ void APIENTRY setConstantBuffers1(D3D10DDI_HDEVICE h, UINT start, UINT count,
   if (start > slots || count > slots - start || (count && !resources)) {
     device->error(E_INVALIDARG); return;
   }
-  ComPtr<ID3D11Buffer> ownedBuffers[slots];
   ID3D11Buffer* buffers[slots] = {};
   for (UINT i = 0; i < count; i++) {
     if (!resources[i].pDrvPrivate) continue;
     auto resource = get(resources[i]);
     if (!owned(device, resource)) return;
-    if (FAILED(resource->backend.As(&ownedBuffers[i]))) { device->error(E_INVALIDARG); return; }
-    D3D11_BUFFER_DESC desc = {}; ownedBuffers[i]->GetDesc(&desc);
-    if (!(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) { device->error(E_INVALIDARG); return; }
-    buffers[i] = ownedBuffers[i].Get();
+    if (!resource->buffer || !(resource->bufferBindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
+      device->error(E_INVALIDARG); return;
+    }
+    buffers[i] = resource->buffer;
   }
   // Validate every resource before changing state, so an invalid tail cannot
   // leave a partially updated binding range. Null entries explicitly unbind.
@@ -2338,16 +2353,16 @@ void APIENTRY setVertexBuffers(D3D10DDI_HDEVICE h, UINT start, UINT count,
     device->error(E_INVALIDARG); return;
   }
   ID3D11Buffer* buffers[slots] = {};
-  ComPtr<ID3D11Buffer> references[slots];
   for (UINT i = 0; i < count; i++) {
     if (!objects[i].pDrvPrivate) continue;
     auto resource = get(objects[i]);
     if (!owned(device, resource)) return;
-    if (FAILED(resource->backend.As(&references[i]))) { device->error(E_INVALIDARG); return; }
-    D3D11_BUFFER_DESC desc = {}; references[i]->GetDesc(&desc);
-    if (!(desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) || offsets[i] > desc.ByteWidth
-        || strides[i] > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES) { device->error(E_INVALIDARG); return; }
-    buffers[i] = references[i].Get();
+    if (!resource->buffer || !(resource->bufferBindFlags & D3D11_BIND_VERTEX_BUFFER)
+        || offsets[i] > resource->bufferByteWidth
+        || strides[i] > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES) {
+      device->error(E_INVALIDARG); return;
+    }
+    buffers[i] = resource->buffer;
   }
   try { if (count) device->context->IASetVertexBuffers(start, count, buffers, strides, offsets); }
   catch (const std::bad_alloc&) { device->error(E_OUTOFMEMORY); }
@@ -2402,19 +2417,19 @@ bool preparePassthroughGeometryShader(Device* device, const std::vector<unsigned
 }
 void APIENTRY setIndexBuffer(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE object, DXGI_FORMAT format, UINT offset) {
   auto device = get(h);
-  ComPtr<ID3D11Buffer> buffer;
+  ID3D11Buffer* buffer = nullptr;
   if (object.pDrvPrivate) {
     auto resource = get(object);
     if (!owned(device, resource)) return;
     if ((format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT)
-        || FAILED(resource->backend.As(&buffer))) { device->error(E_INVALIDARG); return; }
-    D3D11_BUFFER_DESC desc = {}; buffer->GetDesc(&desc);
-    if (!(desc.BindFlags & D3D11_BIND_INDEX_BUFFER) || offset > desc.ByteWidth
+        || !resource->buffer || !(resource->bufferBindFlags & D3D11_BIND_INDEX_BUFFER)
+        || offset > resource->bufferByteWidth
         || offset % (format == DXGI_FORMAT_R16_UINT ? 2 : 4)) { device->error(E_INVALIDARG); return; }
+    buffer = resource->buffer;
   }
   try {
-    device->context->IASetIndexBuffer(buffer.Get(), format, offset);
-    device->indexBound = buffer.Get() != nullptr;
+    device->context->IASetIndexBuffer(buffer, format, offset);
+    device->indexBound = buffer != nullptr;
   } catch (const std::bad_alloc&) { device->error(E_OUTOFMEMORY); }
     catch (...) { device->error(E_FAIL); }
 }
