@@ -904,16 +904,19 @@ namespace dxvk {
       // especially when a multiple such resources are created at once.
       VkDeviceSize maxChunkSize = selectedPool.maxChunkSize;
       uint32_t minResourcesPerChunk = 4u;
+      bool forceDedicated = false;
 
-      if (allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
 #ifdef _WIN32
-        const bool keepSmallCached =
-          (type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
-          m_device->adapter()->info().driverId == VK_DRIVER_ID_MESA_TURNIP;
-#else
-        const bool keepSmallCached = false;
+      // Windows Turnip flushes every live HOST_CACHED BO on each submit.
+      // Avoid rounding small staging/query allocations up to a 4 MiB pool
+      // chunk by using dedicated allocations sized to each resource.
+      if ((type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+       && m_device->adapter()->info().driverId == VK_DRIVER_ID_MESA_TURNIP)
+        forceDedicated = true;
 #endif
-        if ((allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !keepSmallCached) {
+
+      if (!forceDedicated && (allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+        if (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
           // For HVV allocations, it may be beneficial to ignore the chunk size
           // limit if the resource is large. HVV is usually slow to allocate
           // from and may be very limited in size, so we should avoid dedicated
@@ -933,7 +936,7 @@ namespace dxvk {
         }
       }
 
-      if (size * minResourcesPerChunk > maxChunkSize) {
+      if (forceDedicated || size * minResourcesPerChunk > maxChunkSize) {
         DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, nullptr);
 
         if (!memory.memory)
