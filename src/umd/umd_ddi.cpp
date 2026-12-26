@@ -1613,14 +1613,17 @@ void APIENTRY copyRegion1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT dstIn
     device->error(E_INVALIDARG); return;
   }
   if (box.left == box.right || box.top == box.bottom || box.front == box.back) return;
+  const bool blockCopy = source.blockBytes || destination.blockBytes;
+  const UINT srcElemBytes = source.blockBytes ? source.blockBytes : source.texelBytes;
+  const UINT dstElemBytes = destination.blockBytes ? destination.blockBytes : destination.texelBytes;
   if ((dxvk::umd::planar420SampleBytes(source.format) && ((x | y | box.left | box.right | box.top | box.bottom) & 1))
       || (!device->context1 && get(src)->backend.Get() == get(dst)->backend.Get() && srcIndex == dstIndex)
-      || ((source.blockBytes || destination.blockBytes)
+      || (blockCopy
         && (source.dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D
-          || source.blockBytes != destination.blockBytes || source.samples != 1 || destination.samples != 1
+          || srcElemBytes != dstElemBytes || source.samples != 1 || destination.samples != 1
           || !dxvk::umd::copyBlockRegion2D(source.width, source.height, destination.width, destination.height,
-              {box.left, box.top, box.right, box.bottom}, x, y, source.blockBytes)))
-      || (source.blockBytes ? z != 0
+              {box.left, box.top, box.right, box.bottom}, x, y, source.blockBytes, destination.blockBytes)))
+      || (blockCopy ? z != 0
         : !dxvk::umd::volumeCopyFits({destination.width, destination.height, destination.depth}, x, y, z,
             {box.right - box.left, box.bottom - box.top, box.back - box.front}))) {
     device->error(E_INVALIDARG); return;
