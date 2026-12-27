@@ -96,6 +96,102 @@ HRESULT VideoContext::submit() {
   return hr == S_OK || FAILED(hr) ? hr : E_FAIL;
 }
 
+HRESULT VideoContext::readDirect(BYTE* dst, UINT dstBytes, UINT dstPitch, bool& produced) {
+  produced = false;
+  if (m_noDirectRead) return E_NOTIMPL;
+  const ULONGLONG start = GetTickCount64();
+  UINT pollUs = 125;
+  for (;;) {
+    qcdx_video_read_direct msg{};
+    msg.request.magic = QCDX_VIDEO_MAGIC;
+    msg.request.version = QCDX_VIDEO_VERSION;
+    msg.request.operation = QCDX_VIDEO_READ_DIRECT;
+    msg.request.session = m_session;
+    msg.request.ticket = m_ticket;
+    msg.request.result = 0xc0000001u;
+    msg.user_address = uintptr_t(dst);
+    msg.user_bytes = dstBytes;
+    msg.user_pitch = dstPitch;
+    D3DDDICB_ESCAPE escape{};
+    escape.hDevice = m_runtime->device;
+    escape.hContext = m_context;
+    escape.pPrivateDriverData = &msg;
+    escape.PrivateDriverDataSize = sizeof(msg);
+    HRESULT hr = m_runtime->escape(m_runtime->adapter, &escape);
+    if (m_closed) return DXGI_ERROR_DEVICE_REMOVED;
+    if (hr != S_OK) {
+      if (hr == E_INVALIDARG || hr == HRESULT_FROM_NT(0xC000000Du)) {
+        m_noDirectRead = true;
+        return E_NOTIMPL;
+      }
+      return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (msg.request.magic != QCDX_VIDEO_MAGIC || msg.request.version != QCDX_VIDEO_VERSION
+        || msg.request.operation != QCDX_VIDEO_READ_DIRECT)
+      return E_FAIL;
+    if (msg.request.result == 0x103u) {
+      if (GetTickCount64() - start >= 5000) return DXGI_ERROR_DEVICE_HUNG;
+      LARGE_INTEGER due;
+      due.QuadPart = -10LL * pollUs;
+      if (!m_pollTimer || !SetWaitableTimer(m_pollTimer, &due, 0, nullptr, nullptr, FALSE)
+          || WaitForSingleObject(m_pollTimer, 16) == WAIT_FAILED)
+        Sleep(1);
+      pollUs = std::min(pollUs * 2, 1000u);
+      continue;
+    }
+    if (msg.request.result == 0xC000000Du) {
+      m_noDirectRead = true;
+      return E_NOTIMPL;
+    }
+    if (msg.request.result)
+      return LONG(msg.request.result) < 0 ? HRESULT_FROM_NT(msg.request.result) : E_FAIL;
+    produced = msg.request.bytes != 0;
+    return S_OK;
+  }
+}
+
+HRESULT VideoContext::decodeDirect(UINT index, const VideoFrameBuffers& buffers,
+    BYTE* dst, UINT dstBytes, UINT dstPitch, bool& produced) {
+  produced = false;
+  if (m_closed || !m_session) return DXGI_ERROR_DEVICE_REMOVED;
+  if (m_ticket || !dst || !dstBytes) return E_INVALIDARG;
+  if (m_noDirectRead) return E_NOTIMPL;
+  qcdx_video_request msg{};
+  msg.operation = QCDX_VIDEO_PREPARE;
+  msg.output_index = index;
+  msg.picture_bytes = UINT(buffers[0].size());
+  msg.matrix_bytes = UINT(buffers[1].size());
+  msg.slice_bytes = UINT(buffers[2].size());
+  msg.bitstream_bytes = UINT(buffers[3].size());
+  HRESULT hr = request(msg);
+  if (hr != S_OK) return hr;
+  if (!(m_ticket = msg.ticket)) return E_FAIL;
+  try {
+    UINT offset = 0;
+    for (const auto& part : buffers) {
+      for (UINT done = 0; hr == S_OK && done < part.size();) {
+        msg = {};
+        msg.operation = QCDX_VIDEO_WRITE;
+        msg.offset = offset;
+        msg.bytes = std::min<UINT>(QCDX_VIDEO_CHUNK, UINT(part.size()) - done);
+        const UINT bytes = msg.bytes;
+        hr = request(msg, part.data() + done);
+        done += bytes;
+        offset += bytes;
+      }
+    }
+    if (hr == S_OK) hr = submit();
+    if (hr == S_OK) hr = readDirect(dst, dstBytes, dstPitch, produced);
+  } catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
+  if (m_closed) return DXGI_ERROR_DEVICE_REMOVED;
+  msg = {};
+  msg.operation = QCDX_VIDEO_CANCEL;
+  const HRESULT cleanup = request(msg);
+  if (cleanup == S_OK) m_ticket = 0;
+  else close();
+  return hr == S_OK ? cleanup : hr;
+}
+
 HRESULT VideoContext::decode(UINT index, const VideoFrameBuffers& buffers, std::vector<BYTE>& image) {
   if (m_closed || !m_session) return DXGI_ERROR_DEVICE_REMOVED;
   if (m_ticket || image.empty()) return E_INVALIDARG;
