@@ -24,10 +24,12 @@ class VideoContext {
 public:
   HRESULT open(const VideoRuntime& runtime, const qcdx_video_desc& desc);
   HRESULT decode(UINT index, const VideoFrameBuffers& buffers, std::vector<BYTE>& image);
+  HRESULT decodeDirect(UINT index, const VideoFrameBuffers& buffers, BYTE* dst, UINT dstBytes, UINT dstPitch, bool& produced);
   HRESULT close();
 private:
   HRESULT request(qcdx_video_request& message, const BYTE* input = nullptr, BYTE* output = nullptr);
   HRESULT submit();
+  HRESULT readDirect(BYTE* dst, UINT dstBytes, UINT dstPitch, bool& produced);
   const VideoRuntime* m_runtime = nullptr;
   std::vector<BYTE> m_chunk;
   HANDLE m_context = nullptr;
@@ -38,6 +40,7 @@ private:
   UINT m_session = 0;
   UINT m_ticket = 0;
   bool m_closed = false;
+  bool m_noDirectRead = false;
 };
 
 }

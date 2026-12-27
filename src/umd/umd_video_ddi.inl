@@ -13,12 +13,14 @@ struct VideoDecoder {
   qcdx_video_desc desc{};
   const DxvkVideoProfile* profile = nullptr;
   ComPtr<ID3D11Texture2D> output;
+  ComPtr<ID3D11Texture2D> outputStaging;
   UINT outputSlice = 0;
   dxvk::umd::VideoFrame frame;
   ComPtr<ID3D11Buffer> staging;
   bool active = false;
   bool busy = false;
   bool retired = false;
+  bool noDirectStaging = false;
   dxvk::umd::VideoReports reports;
 };
 
@@ -167,6 +169,7 @@ void retireDecoder(VideoDecoder& decoder) {
   decoder.retired = true;
   decoder.context.close();
   decoder.output.Reset();
+  decoder.outputStaging.Reset();
   decoder.staging.Reset();
 }
 void clearVideoChildren(Device* d) noexcept {
@@ -397,7 +400,51 @@ HRESULT finishDecode(Device* device, VideoDecoder& decoder) {
   DxvkVideoReport report{};
   const HRESULT ready = device->memory.waitForAcquire();
   if (ready != S_OK) return ready;
-  HRESULT hr = decoder.frame.decode(decoder.context, *decoder.profile, decoder.desc, report);
+  HRESULT hr = E_NOTIMPL;
+  if (!decoder.noDirectStaging) {
+    if (!decoder.outputStaging) {
+      D3D11_TEXTURE2D_DESC sd{};
+      sd.Width = width;
+      sd.Height = height;
+      sd.MipLevels = 1;
+      sd.ArraySize = 1;
+      sd.Format = decoder.profile->format;
+      sd.SampleDesc.Count = 1;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      if (FAILED(device->backend->CreateTexture2D(&sd, nullptr, &decoder.outputStaging)))
+        decoder.noDirectStaging = true;
+    }
+    if (decoder.outputStaging) {
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      if (SUCCEEDED(ctx->Map(decoder.outputStaging.Get(), 0, D3D11_MAP_WRITE, 0, &mapped))
+          && mapped.pData && mapped.RowPitch >= pitch) {
+        const UINT dstBytes = mapped.RowPitch * (height + height / 2);
+        bool produced = false;
+        hr = decoder.frame.decodeDirect(decoder.context, *decoder.profile, decoder.desc,
+          static_cast<BYTE*>(mapped.pData), dstBytes, mapped.RowPitch, produced, report);
+        ctx->Unmap(decoder.outputStaging.Get(), 0);
+        if (hr == S_OK && !decoder.retired && !device->retired) {
+          if (produced) {
+            ctx->CopySubresourceRegion(target.Get(), decoder.outputSlice, 0, 0, 0,
+              decoder.outputStaging.Get(), 0, nullptr);
+            hr = device->backend->GetDeviceRemovedReason();
+          }
+          if (hr == S_OK) decoder.reports.push(report);
+          return hr;
+        }
+        if (hr == E_NOTIMPL) {
+          decoder.noDirectStaging = true;
+        } else {
+          return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
+        }
+      } else {
+        if (mapped.pData) ctx->Unmap(decoder.outputStaging.Get(), 0);
+        decoder.noDirectStaging = true;
+      }
+    }
+  }
+  hr = decoder.frame.decode(decoder.context, *decoder.profile, decoder.desc, report);
   if (hr != S_OK || decoder.retired || device->retired) return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
   const auto& pixels = decoder.frame.pixels;
   if (!pixels.empty()) {
