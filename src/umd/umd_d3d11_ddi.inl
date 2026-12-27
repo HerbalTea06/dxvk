@@ -38,10 +38,14 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
     // Paired KMD allocations currently describe only a plain 2D image. Keep
     // the existing shared/present ownership path and reject extra semantics.
     constexpr UINT legacyMisc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP | D3D10_DDI_RESOURCE_MISC_SHARED;
+    const bool allowUav = (args->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS)
+      && !args->pPrimaryDesc && args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D
+      && (args->BindFlags & D3D10_DDI_BIND_PRESENT) && args->SampleDesc.Count == 1;
     if (args->ByteStride || (dxvk::umd::resourceMiscFlags(*args) & ~legacyMisc)
-        || (args->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS)) return DXGI_ERROR_UNSUPPORTED;
-    const auto legacy = dxvk::umd::resource10Fields(*args);
-    return createResourceData(device, &legacy, resource, runtime);
+        || ((args->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) && !allowUav)) return DXGI_ERROR_UNSUPPORTED;
+    auto legacy = dxvk::umd::resource10Fields(*args);
+    if (allowUav) legacy.BindFlags &= ~D3D11_DDI_BIND_UNORDERED_ACCESS;
+    return createResourceData(device, &legacy, resource, runtime, false, false, allowUav);
   }
   D3D11_TEXTURE3D_DESC volume = {};
   if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D) {

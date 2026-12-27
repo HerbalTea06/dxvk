@@ -900,7 +900,7 @@ HRESULT openResourceData(Device* device, const D3D10DDIARG_OPENRESOURCE* args,
 }
 HRESULT createResourceData(Device* device,
     const D3D10DDIARG_CREATERESOURCE* args, Resource* resource,
-    D3D10DDI_HRTRESOURCE runtime, bool cubeArrays10_1 = false, bool capture = false) {
+    D3D10DDI_HRTRESOURCE runtime, bool cubeArrays10_1 = false, bool capture = false, bool allowUav = false) {
   resource->owner = device;
   resource->nativeFormat = args ? args->Format : DXGI_FORMAT_UNKNOWN;
   UINT miscFlags = 0;
@@ -922,7 +922,7 @@ HRESULT createResourceData(Device* device,
     resource->primaryOutput = args->pPrimaryDesc;
     resource->primaryDriverFlags = primary.driverFlags;
   }
-  resource->nativeBindFlags = args->BindFlags;
+  resource->nativeBindFlags = args->BindFlags | (allowUav ? D3D11_DDI_BIND_UNORDERED_ACCESS : 0);
   D3D11_TEXTURE1D_DESC oneDimensional = {};
   if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D &&
       !dxvk::umd::texture1DDesc(*args, miscFlags, oneDimensional)) return E_INVALIDARG;
@@ -971,7 +971,8 @@ HRESULT createResourceData(Device* device,
       D3D11_BUFFER_DESC desc = {};
       desc.ByteWidth = args->pMipInfoList[0].TexelWidth;
       desc.Usage = static_cast<D3D11_USAGE>(args->Usage);
-      desc.BindFlags = args->BindFlags & D3D10_DDI_BIND_PIPELINE_MASK;
+      desc.BindFlags = (args->BindFlags & D3D10_DDI_BIND_PIPELINE_MASK)
+        | (allowUav ? D3D11_BIND_UNORDERED_ACCESS : 0);
       desc.CPUAccessFlags = ((args->MapFlags & D3D10_DDI_CPU_ACCESS_READ) ? D3D11_CPU_ACCESS_READ : 0)
                          | ((args->MapFlags & D3D10_DDI_CPU_ACCESS_WRITE) ? D3D11_CPU_ACCESS_WRITE : 0);
       ComPtr<ID3D11Buffer> buffer;
@@ -1005,7 +1006,8 @@ HRESULT createResourceData(Device* device,
       desc.SampleDesc = args->SampleDesc;
       desc.Usage = static_cast<D3D11_USAGE>(args->Usage);
       desc.MiscFlags = miscFlags;
-      desc.BindFlags = args->BindFlags & D3D10_DDI_BIND_PIPELINE_MASK;
+      desc.BindFlags = (args->BindFlags & D3D10_DDI_BIND_PIPELINE_MASK)
+        | (allowUav ? D3D11_BIND_UNORDERED_ACCESS : 0);
       desc.CPUAccessFlags = ((args->MapFlags & D3D10_DDI_CPU_ACCESS_READ) ? D3D11_CPU_ACCESS_READ : 0)
                          | ((args->MapFlags & D3D10_DDI_CPU_ACCESS_WRITE) ? D3D11_CPU_ACCESS_WRITE : 0);
       ComPtr<ID3D11Texture2D> texture;
