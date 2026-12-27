@@ -87,8 +87,8 @@ HRESULT APIENTRY caps(D3D10DDI_HADAPTER handle, const D3D10_2DDIARG_GETCAPS* arg
       return S_OK;
     case D3DWDDM2_0DDICAPS_GPUVA_CAPS:
       if (args->DataSize != sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) return E_INVALIDARG;
-      // One A660 buffer object can span at most 256 MiB.
-      static_cast<D3DWDDM2_0DDI_GPUVA_CAPS_DATA*>(args->pData)->MaxGPUVirtualAddressBitsPerResource = 28;
+      // One A660 buffer object can span at most 1 GiB.
+      static_cast<D3DWDDM2_0DDI_GPUVA_CAPS_DATA*>(args->pData)->MaxGPUVirtualAddressBitsPerResource = 30;
       return S_OK;
     case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1:
       if (args->DataSize != sizeof(D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1)) return E_INVALIDARG;
