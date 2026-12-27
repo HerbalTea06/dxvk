@@ -10,7 +10,10 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
       || args->MipLevels > D3D11_REQ_MIP_LEVELS
       || args->ArraySize > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) return E_INVALIDARG;
   if (args->BindFlags & D3D11_DDI_BIND_DECODER) {
-    if (!device->video.profiles || args->pPrimaryDesc || args->pInitialDataUP || args->MiscFlags
+    const UINT allowedMisc = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D
+      ? D3D10_DDI_RESOURCE_MISC_SHARED : 0;
+    if (!device->video.profiles || args->pPrimaryDesc || args->pInitialDataUP
+        || (args->MiscFlags & ~allowedMisc)
         || args->MipLevels != 1 || args->SampleDesc.Count != 1 || args->SampleDesc.Quality)
       return E_INVALIDARG;
     if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
@@ -18,14 +21,20 @@ HRESULT createResourceData11(Device* device, const D3D11DDIARG_CREATERESOURCE* a
         return E_INVALIDARG;
       resource->decoderBuffer = args->DecoderBufferType;
     } else if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D
-        || !(device->video.profiles & formatProfiles(args->Format)) || args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags
+        || !(device->video.profiles & formatProfiles(args->Format))
+        || !((args->Usage == D3D10_DDI_USAGE_DEFAULT && !args->MapFlags)
+          || (args->Usage == D3D10_DDI_USAGE_DYNAMIC && args->MapFlags == D3D10_DDI_CPU_ACCESS_WRITE))
         || (args->BindFlags & ~(D3D11_DDI_BIND_DECODER | D3D11_DDI_BIND_VIDEO_ENCODER | D3D10_DDI_BIND_SHADER_RESOURCE))
         || ((args->pMipInfoList[0].TexelWidth | args->pMipInfoList[0].TexelHeight) & 1)) return E_INVALIDARG;
   }
   UINT misc = 0, bindings = 0;
   if (!dxvk::umd::resource11Flags(*args, misc, bindings)) return E_INVALIDARG;
+  const bool backendOnlyShared =
+      !(args->pPrimaryDesc || (args->BindFlags & D3D10_DDI_BIND_PRESENT))
+      && (args->ArraySize > 1
+        || (args->BindFlags & (D3D11_DDI_BIND_DECODER | D3D11_DDI_BIND_VIDEO_ENCODER)));
   if (args->pPrimaryDesc || (args->BindFlags & D3D10_DDI_BIND_PRESENT)
-      || (args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED)) {
+      || ((args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) && !backendOnlyShared)) {
     // Paired KMD allocations currently describe only a plain 2D image. Keep
     // the existing shared/present ownership path and reject extra semantics.
     constexpr UINT legacyMisc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP | D3D10_DDI_RESOURCE_MISC_SHARED;
