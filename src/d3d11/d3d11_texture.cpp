@@ -902,7 +902,7 @@ namespace dxvk {
     
     bool useCached = m_device->GetOptions()->cachedDynamicResources == ~0u;
 
-    if (m_desc.Usage == D3D11_USAGE_STAGING || useCached)
+    if ((m_desc.Usage == D3D11_USAGE_STAGING && (m_desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ)) || useCached)
       memType |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
     auto& entry = m_buffers[Subresource];
