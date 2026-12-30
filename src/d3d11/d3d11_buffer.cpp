@@ -357,8 +357,9 @@ namespace dxvk {
       
       case D3D11_USAGE_STAGING:
         memoryFlags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                    |  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                    |  VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                    |  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (m_desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ)
+          memoryFlags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         break;
     }
     
