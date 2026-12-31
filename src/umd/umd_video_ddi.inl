@@ -5,10 +5,23 @@ struct DecoderView : Child {
   D3D11_TEXTURE2D_DESC desc{};
   UINT slice = 0;
   UINT profile = 0;
+  bool targetShared = false;
   bool retired = false;
 };
 
+struct PendingVideoDecode {
+  UINT slot = 0;
+  UINT ticket = 0;
+  ComPtr<ID3D11Texture2D> target;
+  UINT slice = 0;
+  UINT width = 0;
+  UINT height = 0;
+  bool targetShared = false;
+  DxvkVideoReport report{};
+};
+
 struct VideoDecoder {
+  Device* owner = nullptr;
   dxvk::umd::VideoContext context;
   qcdx_video_desc desc{};
   qcdx_video_layout extLayout{};
@@ -16,8 +29,10 @@ struct VideoDecoder {
   ComPtr<ID3D11Texture2D> output;
   ComPtr<ID3D11Texture2D> outputStaging;
   std::vector<std::shared_ptr<dxvk::umd::VideoOutputBuffer>> extOutputs;
+  std::vector<PendingVideoDecode> pending;
   UINT extNextSlot = 0;
   UINT outputSlice = 0;
+  bool outputShared = false;
   dxvk::umd::VideoFrame frame;
   ComPtr<ID3D11Buffer> staging;
   bool active = false;
@@ -45,6 +60,7 @@ struct VideoProcessorInputView : Child {
   Device* owner = nullptr;
   ComPtr<ID3D11VideoProcessorInputView> backend;
   std::shared_ptr<dxvk::umd::SharedSurface> shared;
+  ID3D11Resource* videoResource = nullptr;
   bool retired = false;
 };
 
@@ -169,8 +185,127 @@ void APIENTRY decodeBufferInfo(D3D10DDI_HDEVICE h, const D3D11_1DDI_VIDEO_DECODE
 template<typename Desc>
 SIZE_T APIENTRY decodePrivateSize(D3D10DDI_HDEVICE, const Desc*) { return sizeof(RegisteredChildPrivate); }
 
+HRESULT retirePendingEntry(Device* device, VideoDecoder& decoder, bool wait, bool& completed) {
+  completed = false;
+  if (decoder.pending.empty()) return S_OK;
+  const PendingVideoDecode entry = decoder.pending.front();
+  bool done = false, produced = false, interlaced = false;
+  HRESULT hr = decoder.context.checkZeroCopy(entry.ticket, wait, done, produced, interlaced);
+  if (hr == S_OK && !done) return S_OK;
+  decoder.pending.erase(decoder.pending.begin());
+  if (device && device->pendingVideoCount) --device->pendingVideoCount;
+  completed = true;
+  if (hr != S_OK || decoder.retired || !device || device->retired) {
+    decoder.context.cancelTicket(entry.ticket);
+    return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
+  }
+  if (produced) {
+    hr = dxvk::umd::copyVideoOutputToTexture(device->context.Get(), entry.target.Get(), entry.slice,
+      entry.width, entry.height, *decoder.extOutputs[entry.slot],
+      decoder.extLayout.pitch, decoder.extLayout.chroma_offset);
+    const HRESULT cancelHr = decoder.context.cancelTicket(entry.ticket);
+    if (hr == S_OK) hr = cancelHr;
+  } else if (interlaced) {
+    const UINT pitch = entry.width * dxvk::umd::planar420SampleBytes(decoder.profile->format);
+    const UINT fallbackBytes = UINT(size_t(entry.width) * entry.height
+      * dxvk::umd::planar420SampleBytes(decoder.profile->format) * 3 / 2);
+    hr = decoder.context.readFallbackAndCancel(entry.ticket, decoder.frame.pixels, fallbackBytes);
+    if (hr == S_OK && !decoder.frame.pixels.empty()) {
+      const D3D11_BOX region{0, 0, 0, entry.width, entry.height, 1};
+      device->context->UpdateSubresource(entry.target.Get(), entry.slice, &region,
+        decoder.frame.pixels.data(), pitch, UINT(decoder.frame.pixels.size()));
+      hr = device->backend->GetDeviceRemovedReason();
+    }
+    decoder.noZeroCopy = true;
+  } else {
+    hr = decoder.context.cancelTicket(entry.ticket);
+  }
+  if (hr == S_OK) decoder.reports.push(entry.report);
+  return hr;
+}
+
+bool pendingSliceMatches(const PendingVideoDecode& entry, ID3D11Resource* resource, UINT firstSlice, UINT sliceCount) {
+  if (resource && entry.target.Get() != resource) return false;
+  if (sliceCount == UINT_MAX) return true;
+  return entry.slice >= firstSlice && entry.slice - firstSlice < sliceCount;
+}
+
+void pollDecoderPending(Device* device, VideoDecoder& decoder) {
+  while (!decoder.pending.empty() && !decoder.retired && !device->retired) {
+    bool completed = false;
+    const HRESULT hr = retirePendingEntry(device, decoder, false, completed);
+    if (FAILED(hr)) { device->error(hr); return; }
+    if (!completed) break;
+  }
+}
+
+bool flushDecoderPending(Device* device, VideoDecoder& decoder, ID3D11Resource* resource, UINT firstSlice, UINT sliceCount) {
+  if (decoder.pending.empty()) return true;
+  pollDecoderPending(device, decoder);
+  size_t need = 0;
+  for (size_t i = 0; i < decoder.pending.size(); ++i) {
+    if (pendingSliceMatches(decoder.pending[i], resource, firstSlice, sliceCount))
+      need = i + 1;
+  }
+  while (need-- && !decoder.pending.empty()) {
+    bool completed = false;
+    const HRESULT hr = retirePendingEntry(device, decoder, true, completed);
+    if (FAILED(hr)) {
+      if (!device->retired) device->error(hr);
+      return false;
+    }
+  }
+  return !device->retired;
+}
+
+void pollPendingVideoDecodes(Device* device) {
+  if (!device || !device->pendingVideoCount || device->retired) return;
+  for (VideoDecoder* decoder : device->activeVideoDecoders)
+    if (decoder && !decoder->pending.empty()) pollDecoderPending(device, *decoder);
+}
+
+bool flushPendingVideoDecodes(Device* device, ID3D11Resource* resource, UINT firstSlice, UINT sliceCount) {
+  if (!device || !device->pendingVideoCount) return true;
+  for (VideoDecoder* decoder : device->activeVideoDecoders) {
+    if (decoder && !decoder->pending.empty()
+        && !flushDecoderPending(device, *decoder, resource, firstSlice, sliceCount))
+      return false;
+  }
+  return !device->retired;
+}
+
+bool flushSharedPendingVideoDecodes(Device* device) {
+  if (!device || !device->pendingVideoCount) return true;
+  pollPendingVideoDecodes(device);
+  for (VideoDecoder* decoder : device->activeVideoDecoders) {
+    if (!decoder || decoder->pending.empty()) continue;
+    size_t need = 0;
+    for (size_t i = 0; i < decoder->pending.size(); ++i)
+      if (decoder->pending[i].targetShared) need = i + 1;
+    while (need-- && !decoder->pending.empty()) {
+      bool completed = false;
+      const HRESULT hr = retirePendingEntry(device, *decoder, true, completed);
+      if (FAILED(hr)) {
+        if (!device->retired) device->error(hr);
+        return false;
+      }
+    }
+  }
+  return !device->retired;
+}
+
 void retireDecoder(VideoDecoder& decoder) {
   decoder.retired = true;
+  if (decoder.owner) {
+    auto& list = decoder.owner->activeVideoDecoders;
+    list.erase(std::remove(list.begin(), list.end(), &decoder), list.end());
+    if (decoder.owner->pendingVideoCount >= decoder.pending.size())
+      decoder.owner->pendingVideoCount -= UINT(decoder.pending.size());
+    else
+      decoder.owner->pendingVideoCount = 0;
+    decoder.owner = nullptr;
+  }
+  decoder.pending.clear();
   decoder.context.close();
   decoder.extOutputs.clear();
   decoder.output.Reset();
@@ -206,20 +341,31 @@ HRESULT APIENTRY createDecoder(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVID
   auto reservation = decoders.begin(handle.pDrvPrivate, d->service);
   if (!reservation) return E_INVALIDARG;
   auto decoder = std::make_shared<VideoDecoder>();
+  decoder->owner = d;
   decoder->profile = p;
   decoder->desc = {p->mask, args->Desc.SampleWidth, args->Desc.SampleHeight, UINT(args->Desc.OutputFormat)};
   // DestroyDevice may reenter a context creation/escape callback.
   if (!reservation.publish(decoder)) return DXGI_ERROR_DEVICE_REMOVED;
+  d->activeVideoDecoders.push_back(decoder.get());
   decoder->busy = true;
   HRESULT hr = decoder->context.open(d->video, decoder->desc);
   decoder->busy = false;
-  if (hr != S_OK) decoders.remove(handle.pDrvPrivate, d->service, decoder);
+  if (hr != S_OK) {
+    d->activeVideoDecoders.erase(std::remove(d->activeVideoDecoders.begin(), d->activeVideoDecoders.end(), decoder.get()),
+      d->activeVideoDecoders.end());
+    decoder->owner = nullptr;
+    decoders.remove(handle.pDrvPrivate, d->service, decoder);
+  }
   return hr;
 }
 void APIENTRY destroyDecoder(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE handle) {
   auto d = get(h);
   auto decoder = decoders.lookup(handle.pDrvPrivate, d->service);
-  if (decoders.remove(handle.pDrvPrivate, d->service, decoder)) retireDecoder(*decoder);
+  if (decoders.remove(handle.pDrvPrivate, d->service, decoder)) {
+    if (!d->retired && !decoder->pending.empty())
+      flushDecoderPending(d, *decoder, nullptr, 0, UINT_MAX);
+    retireDecoder(*decoder);
+  }
 }
 
 HRESULT APIENTRY createDecoderView(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW* args,
@@ -234,6 +380,7 @@ HRESULT APIENTRY createDecoderView(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREAT
       if (it == resourceStorage.end() || it->second.phase != ResourcePhase::Live || it->second.owner != device
           || !(resource->nativeBindFlags & D3D11_DDI_BIND_DECODER) || !resource->backend
           || FAILED(resource->backend.As(&view.backend))) return E_INVALIDARG;
+      view.targetShared = resource->shared != nullptr;
     }
     view.backend->GetDesc(&view.desc);
     const auto p = decodeProfileInfo(device, args->DecodeProfile);
@@ -290,6 +437,9 @@ void clearDecoderRects(Device* device, const DecoderView& view, const FLOAT colo
 void clearDecoderView(Device* device, void* handle, const FLOAT color[4], const RECT* rects, UINT count) {
   const auto view = registeredChild(device, decoderViews, handle);
   if (!view) return;
+  if (device->pendingVideoCount
+      && !flushPendingVideoDecodes(device, view->backend.Get(), view->slice, 1))
+    return;
   try {
     if (view->desc.Format == DXGI_FORMAT_NV12)
       clearDecoderRects<BYTE>(device, *view, color, rects, count);
@@ -315,9 +465,13 @@ HRESULT APIENTRY beginDecode(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE key, const D
   if (decoder->active || decoder->busy) return DXGI_ERROR_WAS_STILL_DRAWING;
   if (view->desc.Width < decoder->desc.width || view->desc.Height < decoder->desc.height
       || view->profile != decoder->desc.profile || view->desc.Format != decoder->desc.format) return E_INVALIDARG;
+  if (device->pendingVideoCount
+      && !flushPendingVideoDecodes(device, view->backend.Get(), view->slice, 1))
+    return DXGI_ERROR_DEVICE_REMOVED;
   decoder->frame.clear();
   decoder->output = view->backend;
   decoder->outputSlice = view->slice;
+  decoder->outputShared = view->targetShared;
   decoder->active = true;
   return S_OK;
 }
@@ -410,7 +564,7 @@ HRESULT finishDecode(Device* device, VideoDecoder& decoder) {
     if (decoder.extOutputs.empty()) {
       qcdx_video_layout layout{};
       if (decoder.context.queryLayout(layout) == S_OK) {
-        const UINT desired = layout.total_bytes > (32u * 1024u * 1024u) ? 2u : 3u;
+        const UINT desired = layout.total_bytes > (32u * 1024u * 1024u) ? 3u : 4u;
         const UINT count = std::min(desired, std::min(layout.max_slots, UINT(QCDX_VIDEO_MAX_EXT_OUTPUTS)));
         decoder.extOutputs.reserve(count);
         for (UINT i = 0; i < count; ++i) {
@@ -433,41 +587,63 @@ HRESULT finishDecode(Device* device, VideoDecoder& decoder) {
       }
     }
     if (!decoder.noZeroCopy && !decoder.extOutputs.empty()) {
-      const UINT count = UINT(decoder.extOutputs.size());
-      UINT chosen = decoder.extNextSlot % count;
-      bool foundFree = false;
-      for (UINT i = 0; i < count; ++i) {
-        const UINT candidate = (decoder.extNextSlot + i) % count;
-        if (!dxvk::umd::isVideoOutputBufferBusy(ctx.Get(), *decoder.extOutputs[candidate])) {
-          chosen = candidate;
-          foundFree = true;
-          break;
+      pollDecoderPending(device, decoder);
+      if (decoder.retired || device->retired) return DXGI_ERROR_DEVICE_REMOVED;
+      if (!decoder.noZeroCopy) {
+        const UINT count = UINT(decoder.extOutputs.size());
+        auto slotInVenus = [&](UINT s) {
+          for (const auto& p : decoder.pending)
+            if (p.slot == s) return true;
+          return false;
+        };
+        UINT chosen = decoder.extNextSlot % count;
+        bool foundFree = false;
+        for (UINT attempt = 0; attempt < 2 && !foundFree; ++attempt) {
+          for (UINT i = 0; i < count; ++i) {
+            const UINT candidate = (decoder.extNextSlot + i) % count;
+            if (!slotInVenus(candidate)
+                && !dxvk::umd::isVideoOutputBufferBusy(ctx.Get(), *decoder.extOutputs[candidate])) {
+              chosen = candidate;
+              foundFree = true;
+              break;
+            }
+          }
+          if (!foundFree && !decoder.pending.empty()) {
+            bool completed = false;
+            hr = retirePendingEntry(device, decoder, true, completed);
+            if (hr != S_OK) return hr;
+            if (decoder.noZeroCopy) break;
+          }
+        }
+        if (!decoder.noZeroCopy) {
+          if (!foundFree) {
+            for (UINT i = 0; i < count; ++i) {
+              const UINT candidate = (decoder.extNextSlot + i) % count;
+              if (!slotInVenus(candidate)) { chosen = candidate; break; }
+            }
+            if (slotInVenus(chosen) && !decoder.pending.empty()) {
+              bool completed = false;
+              hr = retirePendingEntry(device, decoder, true, completed);
+              if (hr != S_OK) return hr;
+            }
+            if (!decoder.noZeroCopy) {
+              hr = dxvk::umd::waitVideoOutputBuffer(ctx.Get(), *decoder.extOutputs[chosen]);
+              if (hr != S_OK) return hr;
+            }
+          }
+          if (!decoder.noZeroCopy) {
+            decoder.extNextSlot = (chosen + 1) % count;
+            UINT ticket = 0;
+            hr = decoder.frame.submitZeroCopy(decoder.context, *decoder.profile, chosen, ticket, report);
+            if (hr != S_OK || decoder.retired || device->retired)
+              return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
+            decoder.pending.push_back(PendingVideoDecode{
+              chosen, ticket, target, decoder.outputSlice, width, height, decoder.outputShared, report});
+            ++device->pendingVideoCount;
+            return S_OK;
+          }
         }
       }
-      if (!foundFree) {
-        hr = dxvk::umd::waitVideoOutputBuffer(ctx.Get(), *decoder.extOutputs[chosen]);
-        if (hr != S_OK) return hr;
-      }
-      decoder.extNextSlot = (chosen + 1) % count;
-      bool produced = false;
-      hr = decoder.frame.decodeZeroCopy(decoder.context, *decoder.profile, decoder.desc, chosen, produced, report);
-      if (hr == S_OK && !decoder.retired && !device->retired) {
-        if (produced) {
-          hr = dxvk::umd::copyVideoOutputToTexture(ctx.Get(), target.Get(), decoder.outputSlice,
-            width, height, *decoder.extOutputs[chosen],
-            decoder.extLayout.pitch, decoder.extLayout.chroma_offset);
-        } else if (!decoder.frame.pixels.empty()) {
-          // Interlaced AVC fallback already decoded this picture to internal output.
-          const D3D11_BOX region{0, 0, 0, width, height, 1};
-          ctx->UpdateSubresource(target.Get(), decoder.outputSlice, &region,
-            decoder.frame.pixels.data(), pitch, UINT(decoder.frame.pixels.size()));
-          hr = device->backend->GetDeviceRemovedReason();
-          decoder.noZeroCopy = true;
-        }
-        if (hr == S_OK) decoder.reports.push(report);
-        return hr;
-      }
-      return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
     }
   }
   if (!decoder.noDirectStaging) {
@@ -545,6 +721,8 @@ HRESULT APIENTRY decodeExtension(D3D10DDI_HDEVICE h, D3D11_1DDI_HDECODE key,
   if (!decoder->profile->statusBytes || args->Function != 7) return DXGI_ERROR_UNSUPPORTED; // DXVA_STATUS_REPORTING_FUNCTION
   if (args->ResourceCount || args->PrivateInputDataSize || !args->pPrivateOutputData
       || args->PrivateOutputDataSize < decoder->profile->statusBytes) return E_INVALIDARG;
+  if (!decoder->pending.empty() && !flushDecoderPending(get(h), *decoder, nullptr, 0, UINT_MAX))
+    return DXGI_ERROR_DEVICE_REMOVED;
   return decoder->reports.read(*decoder->profile, args->pPrivateOutputData, args->PrivateOutputDataSize);
 }
 void APIENTRY queryDecodeCaps(D3D10DDI_HDEVICE h, D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY type, UINT size, void* data) {
@@ -864,6 +1042,8 @@ HRESULT APIENTRY createVideoProcessorInputView(D3D10DDI_HDEVICE h,
           || !resource->backend) return E_INVALIDARG;
       res = resource->backend;
       view.shared = resource->shared;
+      if (resource->nativeBindFlags & D3D11_DDI_BIND_DECODER)
+        view.videoResource = res.Get();
     }
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
     desc.FourCC = args->FourCC;
@@ -1148,6 +1328,9 @@ HRESULT APIENTRY videoProcessorBlt(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSO
     if (!src.Enable) continue;
     auto inputView = registeredChild(device, vpInputViews, src.hInputSurface.pDrvPrivate);
     if (!inputView) return E_INVALIDARG;
+    if (device->pendingVideoCount && inputView->videoResource
+        && !flushPendingVideoDecodes(device, inputView->videoResource, 0, UINT_MAX))
+      return DXGI_ERROR_DEVICE_REMOVED;
     if (!readSharedSurface(device, inputView->shared)) return DXGI_ERROR_DEVICE_REMOVED;
     retainedInputs.push_back(inputView);
     dst.pInputSurface = inputView->backend.Get();

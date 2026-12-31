@@ -27,14 +27,15 @@ public:
   HRESULT registerOutput(UINT slot, void* userAddress, UINT userBytes);
   HRESULT decode(UINT index, const VideoFrameBuffers& buffers, std::vector<BYTE>& image);
   HRESULT decodeDirect(UINT index, const VideoFrameBuffers& buffers, BYTE* dst, UINT dstBytes, UINT dstPitch, bool& produced);
-  HRESULT decodeZeroCopy(UINT index, const VideoFrameBuffers& buffers, UINT slot, bool& produced,
-                         std::vector<BYTE>& interlacedFallback, UINT fallbackBytes);
+  HRESULT submitZeroCopy(UINT index, const VideoFrameBuffers& buffers, UINT slot, UINT& outTicket);
+  HRESULT checkZeroCopy(UINT ticket, bool wait, bool& done, bool& produced, bool& interlaced);
+  HRESULT readFallbackAndCancel(UINT ticket, std::vector<BYTE>& image, UINT fallbackBytes);
+  HRESULT cancelTicket(UINT ticket);
   HRESULT close();
 private:
   HRESULT request(qcdx_video_request& message, const BYTE* input = nullptr, BYTE* output = nullptr);
-  HRESULT submit();
+  HRESULT submit(UINT ticket);
   HRESULT readDirect(BYTE* dst, UINT dstBytes, UINT dstPitch, bool& produced);
-  HRESULT waitZeroCopy(bool& produced, bool& interlaced);
   const VideoRuntime* m_runtime = nullptr;
   std::vector<BYTE> m_chunk;
   HANDLE m_context = nullptr;

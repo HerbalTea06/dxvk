@@ -15,7 +15,7 @@ HRESULT VideoContext::request(qcdx_video_request& msg, const BYTE* input, BYTE* 
   msg.magic = QCDX_VIDEO_MAGIC;
   msg.version = QCDX_VIDEO_VERSION;
   msg.session = m_session;
-  msg.ticket = m_ticket;
+  if (!msg.ticket) msg.ticket = m_ticket;
   msg.result = 0xc0000001u;
   // Escapes with no payload, including teardown, do not allocate.
   if (bytes) {
@@ -82,9 +82,9 @@ HRESULT VideoContext::open(const VideoRuntime& runtime, const qcdx_video_desc& d
   return hr;
 }
 
-HRESULT VideoContext::submit() {
+HRESULT VideoContext::submit(UINT ticket) {
   if (!m_commands || m_capacity < sizeof(qcdx_video_ticket)) return E_FAIL;
-  const qcdx_video_ticket cmd{QCDX_VIDEO_MAGIC, QCDX_VIDEO_VERSION, m_session, m_ticket};
+  const qcdx_video_ticket cmd{QCDX_VIDEO_MAGIC, QCDX_VIDEO_VERSION, m_session, ticket};
   std::memcpy(m_commands, &cmd, sizeof(cmd));
   D3DDDICB_RENDER render{};
   render.hContext = m_context;
@@ -152,39 +152,8 @@ HRESULT VideoContext::registerOutput(UINT slot, void* userAddress, UINT userByte
   return S_OK;
 }
 
-HRESULT VideoContext::waitZeroCopy(bool& produced, bool& interlaced) {
-  produced = false;
-  interlaced = false;
-  const ULONGLONG start = GetTickCount64();
-  UINT pollUs = 125;
-  for (;;) {
-    qcdx_video_request msg{};
-    msg.operation = QCDX_VIDEO_WAIT;
-    HRESULT hr = request(msg);
-    if (hr == E_PENDING) {
-      if (GetTickCount64() - start >= 5000) return DXGI_ERROR_DEVICE_HUNG;
-      LARGE_INTEGER due;
-      due.QuadPart = -10LL * pollUs;
-      if (!m_pollTimer || !SetWaitableTimer(m_pollTimer, &due, 0, nullptr, nullptr, FALSE)
-          || WaitForSingleObject(m_pollTimer, 16) == WAIT_FAILED)
-        Sleep(1);
-      pollUs = std::min(pollUs * 2, 1000u);
-      continue;
-    }
-    if (hr == HRESULT_FROM_NT(0xC00000BBu)) {
-      interlaced = true;
-      return S_OK;
-    }
-    if (hr != S_OK) return hr;
-    produced = msg.bytes != 0;
-    return S_OK;
-  }
-}
-
-HRESULT VideoContext::decodeZeroCopy(UINT index, const VideoFrameBuffers& buffers, UINT slot, bool& produced,
-    std::vector<BYTE>& interlacedFallback, UINT fallbackBytes) {
-  produced = false;
-  interlacedFallback.clear();
+HRESULT VideoContext::submitZeroCopy(UINT index, const VideoFrameBuffers& buffers, UINT slot, UINT& outTicket) {
+  outTicket = 0;
   if (m_closed || !m_session) return DXGI_ERROR_DEVICE_REMOVED;
   if (m_ticket || slot >= QCDX_VIDEO_MAX_EXT_OUTPUTS) return E_INVALIDARG;
   qcdx_video_request msg{};
@@ -197,14 +166,15 @@ HRESULT VideoContext::decodeZeroCopy(UINT index, const VideoFrameBuffers& buffer
   msg.offset = slot + 1;
   HRESULT hr = request(msg);
   if (hr != S_OK) return hr;
-  if (!(m_ticket = msg.ticket)) return E_FAIL;
-  bool interlaced = false;
+  const UINT ticket = msg.ticket;
+  if (!ticket) return E_FAIL;
   try {
     UINT offset = 0;
     for (const auto& part : buffers) {
       for (UINT done = 0; hr == S_OK && done < part.size();) {
         msg = {};
         msg.operation = QCDX_VIDEO_WRITE;
+        msg.ticket = ticket;
         msg.offset = offset;
         msg.bytes = std::min<UINT>(QCDX_VIDEO_CHUNK, UINT(part.size()) - done);
         const UINT bytes = msg.bytes;
@@ -213,18 +183,70 @@ HRESULT VideoContext::decodeZeroCopy(UINT index, const VideoFrameBuffers& buffer
         offset += bytes;
       }
     }
-    if (hr == S_OK) hr = submit();
-    if (hr == S_OK) hr = waitZeroCopy(produced, interlaced);
-    if (hr == S_OK && interlaced && fallbackBytes) {
-      interlacedFallback.resize(fallbackBytes);
-      for (UINT done = 0; hr == S_OK && done < interlacedFallback.size();) {
-        msg = {};
+    if (hr == S_OK) hr = submit(ticket);
+  } catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
+  if (m_closed) return DXGI_ERROR_DEVICE_REMOVED;
+  if (hr != S_OK) {
+    cancelTicket(ticket);
+    return hr;
+  }
+  outTicket = ticket;
+  return S_OK;
+}
+
+HRESULT VideoContext::checkZeroCopy(UINT ticket, bool wait, bool& done, bool& produced, bool& interlaced) {
+  done = false;
+  produced = false;
+  interlaced = false;
+  if (m_closed || !m_session) return DXGI_ERROR_DEVICE_REMOVED;
+  if (!ticket) return E_INVALIDARG;
+  const ULONGLONG start = wait ? GetTickCount64() : 0;
+  UINT pollUs = 125;
+  for (;;) {
+    qcdx_video_request msg{};
+    msg.operation = QCDX_VIDEO_WAIT;
+    msg.ticket = ticket;
+    msg.offset = wait ? 0u : 1u;
+    HRESULT hr = request(msg);
+    if (hr == E_PENDING) {
+      if (!wait) return S_OK;
+      if (GetTickCount64() - start >= 5000) return DXGI_ERROR_DEVICE_HUNG;
+      LARGE_INTEGER due;
+      due.QuadPart = -10LL * pollUs;
+      if (!m_pollTimer || !SetWaitableTimer(m_pollTimer, &due, 0, nullptr, nullptr, FALSE)
+          || WaitForSingleObject(m_pollTimer, 16) == WAIT_FAILED)
+        Sleep(1);
+      pollUs = std::min(pollUs * 2, 1000u);
+      continue;
+    }
+    if (hr == HRESULT_FROM_NT(0xC00000BBu)) {
+      done = true;
+      interlaced = true;
+      return S_OK;
+    }
+    if (hr != S_OK) return hr;
+    done = true;
+    produced = msg.bytes != 0;
+    return S_OK;
+  }
+}
+
+HRESULT VideoContext::readFallbackAndCancel(UINT ticket, std::vector<BYTE>& image, UINT fallbackBytes) {
+  image.clear();
+  if (m_closed || !m_session) return DXGI_ERROR_DEVICE_REMOVED;
+  HRESULT hr = S_OK;
+  try {
+    if (fallbackBytes) {
+      image.resize(fallbackBytes);
+      for (UINT done = 0; hr == S_OK && done < image.size();) {
+        qcdx_video_request msg{};
         msg.operation = QCDX_VIDEO_READ;
+        msg.ticket = ticket;
         msg.offset = done;
-        msg.bytes = std::min<UINT>(QCDX_VIDEO_CHUNK, UINT(interlacedFallback.size()) - done);
-        hr = request(msg, nullptr, interlacedFallback.data() + done);
+        msg.bytes = std::min<UINT>(QCDX_VIDEO_CHUNK, UINT(image.size()) - done);
+        hr = request(msg, nullptr, image.data() + done);
         if (hr == S_FALSE) {
-          interlacedFallback.clear();
+          image.clear();
           hr = S_OK;
           break;
         }
@@ -232,13 +254,19 @@ HRESULT VideoContext::decodeZeroCopy(UINT index, const VideoFrameBuffers& buffer
       }
     }
   } catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
-  if (m_closed) return DXGI_ERROR_DEVICE_REMOVED;
-  msg = {};
-  msg.operation = QCDX_VIDEO_CANCEL;
-  const HRESULT cleanup = request(msg);
-  if (cleanup == S_OK) m_ticket = 0;
-  else close();
+  const HRESULT cleanup = cancelTicket(ticket);
   return hr == S_OK ? cleanup : hr;
+}
+
+HRESULT VideoContext::cancelTicket(UINT ticket) {
+  if (m_closed) return DXGI_ERROR_DEVICE_REMOVED;
+  if (!ticket) return S_OK;
+  qcdx_video_request msg{};
+  msg.operation = QCDX_VIDEO_CANCEL;
+  msg.ticket = ticket;
+  const HRESULT hr = request(msg);
+  if (hr != S_OK) close();
+  return hr;
 }
 
 HRESULT VideoContext::readDirect(BYTE* dst, UINT dstBytes, UINT dstPitch, bool& produced) {
@@ -325,7 +353,7 @@ HRESULT VideoContext::decodeDirect(UINT index, const VideoFrameBuffers& buffers,
         offset += bytes;
       }
     }
-    if (hr == S_OK) hr = submit();
+    if (hr == S_OK) hr = submit(m_ticket);
     if (hr == S_OK) hr = readDirect(dst, dstBytes, dstPitch, produced);
   } catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; }
   if (m_closed) return DXGI_ERROR_DEVICE_REMOVED;
@@ -364,7 +392,7 @@ HRESULT VideoContext::decode(UINT index, const VideoFrameBuffers& buffers, std::
         offset += bytes;
       }
     }
-    if (hr == S_OK) hr = submit();
+    if (hr == S_OK) hr = submit(m_ticket);
     const ULONGLONG start = GetTickCount64();
     UINT pollUs = 125;
     for (UINT done = 0; hr == S_OK && done < image.size();) {

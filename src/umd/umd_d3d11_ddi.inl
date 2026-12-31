@@ -405,6 +405,14 @@ bool computeReady(Device* device) {
   if (device->computeShader->native11 && device->classBindings[unsigned(dxvk::umd::ShaderStage::Compute)].pointers.size()
       != device->computeShader->native11->interfaceSlots) { device->error(E_INVALIDARG); return false; }
   const auto stage = unsigned(dxvk::umd::ShaderStage::Compute);
+  if (device->pendingVideoCount) {
+    pollPendingVideoDecodes(device);
+    for (UINT slot = 0; slot < device->boundVideoHigh[stage]; ++slot) {
+      const auto& ref = device->boundVideo[stage][slot];
+      if (ref.resource && !flushPendingVideoDecodes(device, ref.resource, ref.firstSlice, ref.sliceCount))
+        return false;
+    }
+  }
   for (UINT slot = 0; slot < device->boundSharedHigh[stage]; ++slot)
     if (!readSharedSurface(device, device->boundShared[stage][slot])) return false;
   return true;
