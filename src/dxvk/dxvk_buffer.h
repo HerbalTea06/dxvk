@@ -38,6 +38,9 @@ namespace dxvk {
 
     /// Debug name.
     const char* debugName = nullptr;
+
+    /// Force a dedicated non-relocatable memory allocation.
+    bool dedicated = false;
   };
 
 
@@ -280,6 +283,8 @@ namespace dxvk {
       DxvkAllocationInfo allocationInfo = { };
       allocationInfo.resourceCookie = cookie();
       allocationInfo.properties = m_properties;
+      if (m_info.dedicated)
+        allocationInfo.mode.set(DxvkAllocationMode::Dedicated);
 
       VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
       info.flags = m_info.flags;

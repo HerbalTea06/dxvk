@@ -20,6 +20,13 @@ namespace dxvk {
     friend class D3D11DXGIKeyedMutex;
   public:
     HRESULT IsStagingResourceBusy(ID3D11Resource* resource, BOOL* busy);
+    BOOL IsVideoBufferBusy(const Rc<DxvkBuffer>& buffer, uint64_t sequenceNumber);
+    HRESULT WaitVideoBuffer(const Rc<DxvkBuffer>& buffer, uint64_t sequenceNumber);
+    HRESULT CopyVideoBufferToTexture(ID3D11Texture2D* dstTexture, UINT dstSlice,
+                                     UINT width, UINT height,
+                                     const Rc<DxvkBuffer>& srcBuffer,
+                                     UINT pitch, UINT chromaOffset,
+                                     uint64_t* outSequenceNumber);
     void QueueRuntimeWait(std::function<bool()> wait);
     HRESULT FlushRuntimeSubmission(bool waitForCompletion = false);
     HRESULT GetSharedImageMapping(ID3D11Texture2D* texture, bool read,
