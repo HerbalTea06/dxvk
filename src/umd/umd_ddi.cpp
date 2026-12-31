@@ -113,6 +113,16 @@ struct Device {
   std::array<std::array<std::shared_ptr<dxvk::umd::SharedSurface>,
     D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>, 6> boundShared;
   std::array<UINT, 6> boundSharedHigh{};
+  struct BoundVideoRef {
+    ID3D11Resource* resource = nullptr;
+    UINT firstSlice = 0;
+    UINT sliceCount = 0;
+  };
+  std::array<std::array<BoundVideoRef,
+    D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>, 6> boundVideo{};
+  std::array<UINT, 6> boundVideoHigh{};
+  std::vector<struct VideoDecoder*> activeVideoDecoders;
+  UINT pendingVideoCount = 0;
   std::array<std::shared_ptr<dxvk::umd::SharedSurface>,
     D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> targetShared;
   // Every shared surface this device created or opened, for the publish sweep
@@ -390,7 +400,13 @@ struct ShaderView : Child {
   Device* owner = nullptr;
   ComPtr<ID3D11ShaderResourceView> backend;
   std::shared_ptr<dxvk::umd::SharedSurface> shared;
+  ID3D11Resource* videoResource = nullptr;
+  UINT videoFirstSlice = 0;
+  UINT videoSliceCount = 0;
 };
+void pollPendingVideoDecodes(Device* device);
+bool flushPendingVideoDecodes(Device* device, ID3D11Resource* resource, UINT firstSlice, UINT sliceCount);
+bool flushSharedPendingVideoDecodes(Device* device);
 struct Sampler : Child {
   Device* owner = nullptr;
   ComPtr<ID3D11SamplerState> backend;
@@ -1122,6 +1138,8 @@ void APIENTRY destroyResource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource) {
   }
   auto device = get(h);
   auto object = get(resource);
+  if (device->pendingVideoCount && object->backend)
+    flushPendingVideoDecodes(device, object->backend.Get(), 0, UINT_MAX);
   // Last chance to hand over writes this device made. Destroying the resource
   // does not destroy the surface for whoever else has it open, and after the
   // retirement below there is no live context to publish through. A failure
@@ -1181,6 +1199,17 @@ void APIENTRY createShaderView(D3D10DDI_HDEVICE h,
         if (FAILED(resource.As(&texture))) return E_INVALIDARG;
         D3D11_TEXTURE2D_DESC info = {}; texture->GetDesc(&info);
         if (!dxvk::umd::textureShaderView(*args, info, desc)) return E_INVALIDARG;
+        if ((owner->nativeBindFlags & D3D11_DDI_BIND_DECODER)
+            && args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D) {
+          view.videoResource = resource.Get();
+          if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
+            view.videoFirstSlice = desc.Texture2DArray.FirstArraySlice;
+            view.videoSliceCount = desc.Texture2DArray.ArraySize;
+          } else {
+            view.videoFirstSlice = 0;
+            view.videoSliceCount = 1;
+          }
+        }
       } else if (args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D) {
         ComPtr<ID3D11Texture3D> texture;
         if (FAILED(resource.As(&texture))) return E_INVALIDARG;
@@ -1256,10 +1285,18 @@ void APIENTRY setShaderResources(D3D10DDI_HDEVICE h, UINT start, UINT count,
   // watermark keeps that per-draw scan proportional to what was ever bound.
   auto& bound = device->boundShared[unsigned(Stage)];
   auto& high = device->boundSharedHigh[unsigned(Stage)];
+  auto& vbound = device->boundVideo[unsigned(Stage)];
+  auto& vhigh = device->boundVideoHigh[unsigned(Stage)];
   for (UINT i = 0; i < count; i++) {
     auto view = get(objects[i]);
     bound[start + i] = view ? view->shared : nullptr;
     if (bound[start + i] && start + i >= high) high = start + i + 1;
+    if (view && view->videoResource) {
+      vbound[start + i] = {view->videoResource, view->videoFirstSlice, view->videoSliceCount};
+      if (start + i >= vhigh) vhigh = start + i + 1;
+    } else {
+      vbound[start + i] = {};
+    }
   }
   try {
     if constexpr (Stage == dxvk::umd::ShaderStage::Vertex) device->context->VSSetShaderResources(start, count, views);
@@ -1471,6 +1508,11 @@ void APIENTRY copyResource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_
   if (!dxvk::umd::resourceCopyCompatible(get(dst)->backend.Get(), get(src)->backend.Get())) {
     device->error(E_INVALIDARG); return;
   }
+  if (device->pendingVideoCount) {
+    if (!flushPendingVideoDecodes(device, get(src)->backend.Get(), 0, UINT_MAX)
+        || !flushPendingVideoDecodes(device, get(dst)->backend.Get(), 0, UINT_MAX))
+      return;
+  }
   if (!readSharedSurface(device, get(src)->shared)) return;
   device->context->CopyResource(get(dst)->backend.Get(), get(src)->backend.Get());
   // CopyResource replaces the destination entirely.
@@ -1646,6 +1688,11 @@ void APIENTRY copyRegion1(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT dstIn
             {box.right - box.left, box.bottom - box.top, box.back - box.front}))) {
     device->error(E_INVALIDARG); return;
   }
+  if (device->pendingVideoCount) {
+    if (!flushPendingVideoDecodes(device, get(src)->backend.Get(), srcIndex, 1)
+        || !flushPendingVideoDecodes(device, get(dst)->backend.Get(), dstIndex, 1))
+      return;
+  }
   if (!readSharedSurface(device, get(src)->shared, {box.left, box.top, box.right, box.bottom})) return;
   const bool replacesDestination = !x && !y && !z
     && box.right - box.left == destination.width && box.bottom - box.top == destination.height
@@ -1746,6 +1793,9 @@ void APIENTRY mapResource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE resource,
   if (!out) { device->error(E_INVALIDARG); return; }
   *out = {};
   if (!owned(device, get(resource))) return;
+  if (device->pendingVideoCount
+      && !flushPendingVideoDecodes(device, get(resource)->backend.Get(), subresource, 1))
+    return;
   D3D11_RESOURCE_DIMENSION dimension;
   get(resource)->backend->GetType(&dimension);
   SubresourceInfo volume;
@@ -2439,6 +2489,18 @@ void APIENTRY setIndexBuffer(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE object, DXGI
 // will write. Only bound slots are considered: a device may hold many shared
 // surfaces while a given draw reads one of them.
 bool prepareSharedDraw(Device* device) {
+  if (device->pendingVideoCount) {
+    pollPendingVideoDecodes(device);
+    for (size_t stage = 0; stage < device->boundVideo.size(); stage++) {
+      const auto& bound = device->boundVideo[stage];
+      for (UINT slot = 0; slot < device->boundVideoHigh[stage]; slot++) {
+        if (bound[slot].resource
+            && !flushPendingVideoDecodes(device, bound[slot].resource,
+                 bound[slot].firstSlice, bound[slot].sliceCount))
+          return false;
+      }
+    }
+  }
   if (!device->anySharedSurface) return true;
   for (size_t stage = 0; stage < device->boundShared.size(); stage++) {
     auto& bound = device->boundShared[stage];
@@ -2503,6 +2565,13 @@ void APIENTRY drawIndexedInstanced(D3D10DDI_HDEVICE h, UINT count, UINT instance
 }
 BOOL flushDevice(D3D10DDI_HDEVICE h) {
   auto device = get(h);
+  if (device->pendingVideoCount) {
+    if (device->anySharedSurface) {
+      if (!flushSharedPendingVideoDecodes(device)) return FALSE;
+    } else {
+      pollPendingVideoDecodes(device);
+    }
+  }
   // DDI11's runtime no longer performs this work inside RenderCb. An empty
   // explicit Flush must still offer deferred runtime destruction a chance.
   if (device->callbacks11) device->service->requestAmortizedProcessing();
@@ -3267,6 +3336,7 @@ HRESULT APIENTRY present(DXGI_DDI_ARG_PRESENT* args) {
       DeviceOperation worker(operation.storage, operation.owner);
       auto device = operation.owner.get();
       const HRESULT hr = presentData(device, args);
+      if (!device->retired && device->pendingVideoCount) pollPendingVideoDecodes(device);
       if (!device->retired) openSharedEpoch(device);
       return hr;
     });
