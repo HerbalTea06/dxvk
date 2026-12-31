@@ -11,15 +11,19 @@ struct DecoderView : Child {
 struct VideoDecoder {
   dxvk::umd::VideoContext context;
   qcdx_video_desc desc{};
+  qcdx_video_layout extLayout{};
   const DxvkVideoProfile* profile = nullptr;
   ComPtr<ID3D11Texture2D> output;
   ComPtr<ID3D11Texture2D> outputStaging;
+  std::vector<std::shared_ptr<dxvk::umd::VideoOutputBuffer>> extOutputs;
+  UINT extNextSlot = 0;
   UINT outputSlice = 0;
   dxvk::umd::VideoFrame frame;
   ComPtr<ID3D11Buffer> staging;
   bool active = false;
   bool busy = false;
   bool retired = false;
+  bool noZeroCopy = false;
   bool noDirectStaging = false;
   dxvk::umd::VideoReports reports;
 };
@@ -168,6 +172,7 @@ SIZE_T APIENTRY decodePrivateSize(D3D10DDI_HDEVICE, const Desc*) { return sizeof
 void retireDecoder(VideoDecoder& decoder) {
   decoder.retired = true;
   decoder.context.close();
+  decoder.extOutputs.clear();
   decoder.output.Reset();
   decoder.outputStaging.Reset();
   decoder.staging.Reset();
@@ -401,6 +406,70 @@ HRESULT finishDecode(Device* device, VideoDecoder& decoder) {
   const HRESULT ready = device->memory.waitForAcquire();
   if (ready != S_OK) return ready;
   HRESULT hr = E_NOTIMPL;
+  if (!decoder.noZeroCopy) {
+    if (decoder.extOutputs.empty()) {
+      qcdx_video_layout layout{};
+      if (decoder.context.queryLayout(layout) == S_OK) {
+        const UINT desired = layout.total_bytes > (32u * 1024u * 1024u) ? 2u : 3u;
+        const UINT count = std::min(desired, std::min(layout.max_slots, UINT(QCDX_VIDEO_MAX_EXT_OUTPUTS)));
+        decoder.extOutputs.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+          std::shared_ptr<dxvk::umd::VideoOutputBuffer> buf;
+          void* ptr = nullptr;
+          if (dxvk::umd::createVideoOutputBuffer(device->backend.Get(), layout.total_bytes, buf, &ptr) != S_OK
+              || decoder.context.registerOutput(i, ptr, layout.total_bytes) != S_OK) {
+            for (UINT j = 0; j < decoder.extOutputs.size(); ++j)
+              decoder.context.registerOutput(j, nullptr, 0);
+            decoder.extOutputs.clear();
+            decoder.noZeroCopy = true;
+            break;
+          }
+          decoder.extOutputs.push_back(std::move(buf));
+        }
+        if (!decoder.extOutputs.empty())
+          decoder.extLayout = layout;
+      } else {
+        decoder.noZeroCopy = true;
+      }
+    }
+    if (!decoder.noZeroCopy && !decoder.extOutputs.empty()) {
+      const UINT count = UINT(decoder.extOutputs.size());
+      UINT chosen = decoder.extNextSlot % count;
+      bool foundFree = false;
+      for (UINT i = 0; i < count; ++i) {
+        const UINT candidate = (decoder.extNextSlot + i) % count;
+        if (!dxvk::umd::isVideoOutputBufferBusy(ctx.Get(), *decoder.extOutputs[candidate])) {
+          chosen = candidate;
+          foundFree = true;
+          break;
+        }
+      }
+      if (!foundFree) {
+        hr = dxvk::umd::waitVideoOutputBuffer(ctx.Get(), *decoder.extOutputs[chosen]);
+        if (hr != S_OK) return hr;
+      }
+      decoder.extNextSlot = (chosen + 1) % count;
+      bool produced = false;
+      hr = decoder.frame.decodeZeroCopy(decoder.context, *decoder.profile, decoder.desc, chosen, produced, report);
+      if (hr == S_OK && !decoder.retired && !device->retired) {
+        if (produced) {
+          hr = dxvk::umd::copyVideoOutputToTexture(ctx.Get(), target.Get(), decoder.outputSlice,
+            width, height, *decoder.extOutputs[chosen],
+            decoder.extLayout.pitch, decoder.extLayout.chroma_offset);
+        } else if (!decoder.frame.pixels.empty()) {
+          // Interlaced AVC fallback already decoded this picture to internal output.
+          const D3D11_BOX region{0, 0, 0, width, height, 1};
+          ctx->UpdateSubresource(target.Get(), decoder.outputSlice, &region,
+            decoder.frame.pixels.data(), pitch, UINT(decoder.frame.pixels.size()));
+          hr = device->backend->GetDeviceRemovedReason();
+          decoder.noZeroCopy = true;
+        }
+        if (hr == S_OK) decoder.reports.push(report);
+        return hr;
+      }
+      return FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED;
+    }
+  }
   if (!decoder.noDirectStaging) {
     if (!decoder.outputStaging) {
       D3D11_TEXTURE2D_DESC sd{};

@@ -1040,6 +1040,8 @@ namespace dxvk {
     NoDedicated     = 2,
     /// Do not use device memory. Used to evict resources.
     NoDeviceMemory  = 3,
+    /// Force a dedicated non-relocatable allocation.
+    Dedicated       = 4,
 
     eFlagEnum
   };

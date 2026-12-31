@@ -386,6 +386,74 @@ namespace dxvk {
     return S_OK;
   }
 
+  BOOL D3D11ImmediateContext::IsVideoBufferBusy(const Rc<DxvkBuffer>& buffer, uint64_t sequenceNumber) {
+    D3D10DeviceLock lock = LockContext();
+    if (!buffer)
+      return FALSE;
+    if (sequenceNumber > m_csThread.lastSequenceNumber())
+      return TRUE;
+    m_device->pollCompletions();
+    return buffer->isInUse(DxvkAccess::Read) ? TRUE : FALSE;
+  }
+
+  HRESULT D3D11ImmediateContext::WaitVideoBuffer(const Rc<DxvkBuffer>& buffer, uint64_t sequenceNumber) {
+    D3D10DeviceLock lock = LockContext();
+    if (!buffer)
+      return E_INVALIDARG;
+    if (m_csThread.lastSequenceNumber() >= sequenceNumber) {
+      m_device->pollCompletions();
+      if (!buffer->isInUse(DxvkAccess::Read))
+        return S_OK;
+    }
+    if (!WaitForResource(*buffer, sequenceNumber, D3D11_MAP_WRITE, 0))
+      return DXGI_ERROR_WAS_STILL_DRAWING;
+    return m_parent->GetDeviceRemovedReason();
+  }
+
+  HRESULT D3D11ImmediateContext::CopyVideoBufferToTexture(
+          ID3D11Texture2D*            dstTexture,
+          UINT                        dstSlice,
+          UINT                        width,
+          UINT                        height,
+    const Rc<DxvkBuffer>&             srcBuffer,
+          UINT                        pitch,
+          UINT                        chromaOffset,
+          uint64_t*                   outSequenceNumber) {
+    D3D10DeviceLock lock = LockContext();
+    if (!dstTexture || !srcBuffer || !width || !height || !pitch || !chromaOffset)
+      return E_INVALIDARG;
+    auto dst = GetCommonTexture(dstTexture);
+    if (!dst || !dst->HasImage() || dstSlice >= dst->Desc()->ArraySize
+     || width > dst->Desc()->Width || height > dst->Desc()->Height)
+      return E_INVALIDARG;
+
+    AddCost(GpuCostEstimate::Transfer);
+
+    EmitCs([
+      cDstImage     = dst->GetImage(),
+      cDstSlice     = dstSlice,
+      cWidth        = width,
+      cHeight       = height,
+      cDstFormat    = dst->GetPackedFormat(),
+      cSrcBuffer    = srcBuffer,
+      cPitch        = pitch,
+      cChromaOffset = chromaOffset
+    ] (DxvkContext* ctx) {
+      VkImageSubresourceLayers yLayer  = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, cDstSlice, 1 };
+      VkImageSubresourceLayers uvLayer = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, cDstSlice, 1 };
+      VkExtent3D extent = { cWidth, cHeight, 1 };
+      ctx->copyBufferToImage(cDstImage, yLayer,  VkOffset3D{ 0, 0, 0 }, extent,
+        cSrcBuffer, 0, cPitch, 0, cDstFormat);
+      ctx->copyBufferToImage(cDstImage, uvLayer, VkOffset3D{ 0, 0, 0 }, extent,
+        cSrcBuffer, cChromaOffset, cPitch, 0, cDstFormat);
+    });
+
+    if (outSequenceNumber)
+      *outSequenceNumber = GetCurrentSequenceNumber();
+    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
+    return m_parent->GetDeviceRemovedReason();
+  }
+
   HRESULT D3D11ImmediateContext::GetSharedImageMapping(ID3D11Texture2D* resource,
           bool read, D3D11_MAPPED_SUBRESOURCE* mapping) {
     D3D10DeviceLock lock = LockContext();

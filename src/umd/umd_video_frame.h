@@ -77,6 +77,17 @@ struct VideoFrame {
     if (hr != S_OK) return hr;
     return context.decodeDirect(report.index, buffers, dst, dstBytes, dstPitch, produced);
   }
+  HRESULT decodeZeroCopy(VideoContext& context, const DxvkVideoProfile& profile, const qcdx_video_desc& desc,
+      UINT slot, bool& produced, DxvkVideoReport& report) {
+    if (buffers[0].size() != profile.pictureBytes || buffers[2].empty() || buffers[3].empty())
+      return E_INVALIDARG;
+    HRESULT hr = dxvkVideoPicture(&profile, buffers[0].data(), UINT(buffers[0].size()), &report);
+    if (hr == S_OK)
+      hr = dxvkVideoSlices(&profile, buffers[2].data(), UINT(buffers[2].size()), 0, UINT(buffers[3].size()));
+    if (hr != S_OK) return hr;
+    const UINT fallbackBytes = UINT(size_t(desc.width) * desc.height * planar420SampleBytes(profile.format) * 3 / 2);
+    return context.decodeZeroCopy(report.index, buffers, slot, produced, pixels, fallbackBytes);
+  }
 };
 
 struct VideoReports {
