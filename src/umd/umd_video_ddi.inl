@@ -5,7 +5,7 @@ struct DecoderView : Child {
   D3D11_TEXTURE2D_DESC desc{};
   UINT slice = 0;
   UINT profile = 0;
-  bool targetShared = false;
+  std::shared_ptr<dxvk::umd::SharedSurface> targetShared;
   bool retired = false;
 };
 
@@ -16,7 +16,7 @@ struct PendingVideoDecode {
   UINT slice = 0;
   UINT width = 0;
   UINT height = 0;
-  bool targetShared = false;
+  std::shared_ptr<dxvk::umd::SharedSurface> targetShared;
   DxvkVideoReport report{};
 };
 
@@ -32,7 +32,7 @@ struct VideoDecoder {
   std::vector<PendingVideoDecode> pending;
   UINT extNextSlot = 0;
   UINT outputSlice = 0;
-  bool outputShared = false;
+  std::shared_ptr<dxvk::umd::SharedSurface> outputShared;
   dxvk::umd::VideoFrame frame;
   ComPtr<ID3D11Buffer> staging;
   bool active = false;
@@ -203,6 +203,8 @@ HRESULT retirePendingEntry(Device* device, VideoDecoder& decoder, bool wait, boo
     hr = dxvk::umd::copyVideoOutputToTexture(device->context.Get(), entry.target.Get(), entry.slice,
       entry.width, entry.height, *decoder.extOutputs[entry.slot],
       decoder.extLayout.pitch, decoder.extLayout.chroma_offset);
+    if (hr == S_OK && entry.targetShared)
+      wroteSharedSurface(device, entry.targetShared);
     const HRESULT cancelHr = decoder.context.cancelTicket(entry.ticket);
     if (hr == S_OK) hr = cancelHr;
   } else if (interlaced) {
@@ -215,6 +217,8 @@ HRESULT retirePendingEntry(Device* device, VideoDecoder& decoder, bool wait, boo
       device->context->UpdateSubresource(entry.target.Get(), entry.slice, &region,
         decoder.frame.pixels.data(), pitch, UINT(decoder.frame.pixels.size()));
       hr = device->backend->GetDeviceRemovedReason();
+      if (hr == S_OK && entry.targetShared)
+        wroteSharedSurface(device, entry.targetShared);
     }
     decoder.noZeroCopy = true;
   } else {
@@ -309,6 +313,7 @@ void retireDecoder(VideoDecoder& decoder) {
   decoder.context.close();
   decoder.extOutputs.clear();
   decoder.output.Reset();
+  decoder.outputShared.reset();
   decoder.outputStaging.Reset();
   decoder.staging.Reset();
 }
@@ -380,7 +385,7 @@ HRESULT APIENTRY createDecoderView(D3D10DDI_HDEVICE h, const D3D11_1DDIARG_CREAT
       if (it == resourceStorage.end() || it->second.phase != ResourcePhase::Live || it->second.owner != device
           || !(resource->nativeBindFlags & D3D11_DDI_BIND_DECODER) || !resource->backend
           || FAILED(resource->backend.As(&view.backend))) return E_INVALIDARG;
-      view.targetShared = resource->shared != nullptr;
+      view.targetShared = resource->shared;
     }
     view.backend->GetDesc(&view.desc);
     const auto p = decodeProfileInfo(device, args->DecodeProfile);
@@ -1339,6 +1344,9 @@ HRESULT APIENTRY videoProcessorBlt(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSO
       for (UINT j = 0; j < src.PastFrames; ++j) {
         auto past = registeredChild(device, vpInputViews, src.pPastSurfaces[j].pDrvPrivate);
         if (!past) return E_INVALIDARG;
+        if (device->pendingVideoCount && past->videoResource
+            && !flushPendingVideoDecodes(device, past->videoResource, 0, UINT_MAX))
+          return DXGI_ERROR_DEVICE_REMOVED;
         if (!readSharedSurface(device, past->shared)) return DXGI_ERROR_DEVICE_REMOVED;
         retainedInputs.push_back(past);
         pastArrays[i].push_back(past->backend.Get());
@@ -1351,6 +1359,9 @@ HRESULT APIENTRY videoProcessorBlt(D3D10DDI_HDEVICE h, D3D11_1DDI_HVIDEOPROCESSO
       for (UINT j = 0; j < src.FutureFrames; ++j) {
         auto future = registeredChild(device, vpInputViews, src.pFutureSurfaces[j].pDrvPrivate);
         if (!future) return E_INVALIDARG;
+        if (device->pendingVideoCount && future->videoResource
+            && !flushPendingVideoDecodes(device, future->videoResource, 0, UINT_MAX))
+          return DXGI_ERROR_DEVICE_REMOVED;
         if (!readSharedSurface(device, future->shared)) return DXGI_ERROR_DEVICE_REMOVED;
         retainedInputs.push_back(future);
         futureArrays[i].push_back(future->backend.Get());

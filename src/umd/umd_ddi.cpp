@@ -633,6 +633,7 @@ void APIENTRY endQuery(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY object) {
   auto device = get(h); auto query = registeredChild(device, queryStorage, object.pDrvPrivate);
   if (!query) return;
   if (device->predicate.Get() == query->backend.Get()) { device->error(E_INVALIDARG); return; }
+  if (device->pendingVideoCount && !flushSharedPendingVideoDecodes(device)) return;
   try {
     // D3D10 QueryEnd without Begin is an empty query interval, including
     // reuse of an already issued query. This is explicitly legal in the DDI.

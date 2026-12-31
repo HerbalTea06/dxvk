@@ -423,31 +423,82 @@ namespace dxvk {
     if (!dstTexture || !srcBuffer || !width || !height || !pitch || !chromaOffset)
       return E_INVALIDARG;
     auto dst = GetCommonTexture(dstTexture);
-    if (!dst || !dst->HasImage() || dstSlice >= dst->Desc()->ArraySize
+    if (!dst || dstSlice >= dst->Desc()->ArraySize
      || width > dst->Desc()->Width || height > dst->Desc()->Height)
       return E_INVALIDARG;
 
     AddCost(GpuCostEstimate::Transfer);
 
-    EmitCs([
-      cDstImage     = dst->GetImage(),
-      cDstSlice     = dstSlice,
-      cWidth        = width,
-      cHeight       = height,
-      cDstFormat    = dst->GetPackedFormat(),
-      cSrcBuffer    = srcBuffer,
-      cPitch        = pitch,
-      cChromaOffset = chromaOffset
-    ] (DxvkContext* ctx) {
-      VkImageSubresourceLayers yLayer  = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, cDstSlice, 1 };
-      VkImageSubresourceLayers uvLayer = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, cDstSlice, 1 };
-      VkExtent3D extent = { cWidth, cHeight, 1 };
-      ctx->copyBufferToImage(cDstImage, yLayer,  VkOffset3D{ 0, 0, 0 }, extent,
-        cSrcBuffer, 0, cPitch, 0, cDstFormat);
-      ctx->copyBufferToImage(cDstImage, uvLayer, VkOffset3D{ 0, 0, 0 }, extent,
-        cSrcBuffer, cChromaOffset, cPitch, 0, cDstFormat);
-    });
+    UINT dstSubresource = D3D11CalcSubresource(0, dstSlice, dst->Desc()->MipLevels);
 
+    if (dst->HasImage()) {
+      EmitCs([
+        cDstImage     = dst->GetImage(),
+        cDstSlice     = dstSlice,
+        cWidth        = width,
+        cHeight       = height,
+        cDstFormat    = dst->GetPackedFormat(),
+        cSrcBuffer    = srcBuffer,
+        cPitch        = pitch,
+        cChromaOffset = chromaOffset
+      ] (DxvkContext* ctx) {
+        VkImageSubresourceLayers yLayer  = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, cDstSlice, 1 };
+        VkImageSubresourceLayers uvLayer = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, cDstSlice, 1 };
+        VkExtent3D extent = { cWidth, cHeight, 1 };
+        ctx->copyBufferToImage(cDstImage, yLayer,  VkOffset3D{ 0, 0, 0 }, extent,
+          cSrcBuffer, 0, cPitch, 0, cDstFormat);
+        ctx->copyBufferToImage(cDstImage, uvLayer, VkOffset3D{ 0, 0, 0 }, extent,
+          cSrcBuffer, cChromaOffset, cPitch, 0, cDstFormat);
+      });
+    } else {
+      auto dstBuffer = dst->GetMappedBuffer(dstSubresource);
+      auto formatInfo = lookupFormatInfo(dst->GetPackedFormat());
+      if (!dstBuffer || !formatInfo || !formatInfo->flags.test(DxvkFormatFlag::MultiPlane))
+        return E_INVALIDARG;
+      auto yLayout  = dst->GetSubresourceLayout(VK_IMAGE_ASPECT_PLANE_0_BIT, dstSubresource);
+      auto uvLayout = dst->GetSubresourceLayout(VK_IMAGE_ASPECT_PLANE_1_BIT, dstSubresource);
+      const auto& yPlane  = formatInfo->planes[0];
+      const auto& uvPlane = formatInfo->planes[1];
+      if (!yPlane.elementSize || !uvPlane.elementSize
+       || (pitch % yPlane.elementSize) || (pitch % uvPlane.elementSize))
+        return E_INVALIDARG;
+      VkExtent3D yDstSize  = { uint32_t(yLayout.RowPitch / yPlane.elementSize), dst->Desc()->Height, 1u };
+      VkExtent3D ySrcSize  = { uint32_t(pitch / yPlane.elementSize), height, 1u };
+      VkExtent3D yExtent   = { width, height, 1u };
+      VkExtent3D uvDstSize = { uint32_t(uvLayout.RowPitch / uvPlane.elementSize),
+                               dst->Desc()->Height / uvPlane.blockSize.height, 1u };
+      VkExtent3D uvSrcSize = { uint32_t(pitch / uvPlane.elementSize),
+                               height / uvPlane.blockSize.height, 1u };
+      VkExtent3D uvExtent  = { width / uvPlane.blockSize.width,
+                               height / uvPlane.blockSize.height, 1u };
+      EmitCs([
+        cDstBuffer    = std::move(dstBuffer),
+        cSrcBuffer    = srcBuffer,
+        cYDstStart    = yLayout.Offset,
+        cYDstSize     = yDstSize,
+        cYSrcSize     = ySrcSize,
+        cYExtent      = yExtent,
+        cYElem        = yPlane.elementSize,
+        cUvDstStart   = uvLayout.Offset,
+        cUvDstSize    = uvDstSize,
+        cUvSrcStart   = VkDeviceSize(chromaOffset),
+        cUvSrcSize    = uvSrcSize,
+        cUvExtent     = uvExtent,
+        cUvElem       = uvPlane.elementSize
+      ] (DxvkContext* ctx) {
+        ctx->copyPackedBufferImage(
+          cDstBuffer, cYDstStart, VkOffset3D{ 0, 0, 0 }, cYDstSize,
+          cSrcBuffer, 0,          VkOffset3D{ 0, 0, 0 }, cYSrcSize,
+          cYExtent, cYElem);
+        ctx->copyPackedBufferImage(
+          cDstBuffer, cUvDstStart, VkOffset3D{ 0, 0, 0 }, cUvDstSize,
+          cSrcBuffer, cUvSrcStart, VkOffset3D{ 0, 0, 0 }, cUvSrcSize,
+          cUvExtent, cUvElem);
+      });
+    }
+
+    if (dst->HasSequenceNumber())
+      TrackTextureSequenceNumber(dst, dstSubresource);
     if (outSequenceNumber)
       *outSequenceNumber = GetCurrentSequenceNumber();
     ConsiderFlush(GpuFlushType::ImplicitStrongHint);

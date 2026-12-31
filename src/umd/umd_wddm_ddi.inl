@@ -64,6 +64,12 @@ BOOL APIENTRY flushContexts(D3D10DDI_HDEVICE h, UINT, UINT flags) {
 // The rendering device owns a separate Turnip context. Publishing a VidMM
 // surface orders its pixels; an exclusively private object needs a GPU fence.
 HRESULT finishTokenProducer(Device* device, Resource* resource, DXGI_DDI_HRESOURCE storage) {
+  if (device->pendingVideoCount) {
+    const bool ok = resource && resource->backend
+      ? flushPendingVideoDecodes(device, resource->backend.Get(), 0, UINT_MAX)
+      : flushSharedPendingVideoDecodes(device);
+    if (!ok) return DXGI_ERROR_DEVICE_REMOVED;
+  }
   if (!resource) {
     const HRESULT hr = publishSharedSurfaces(device);
     if (hr != S_OK) return hr;
